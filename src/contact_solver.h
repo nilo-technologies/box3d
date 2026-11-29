@@ -34,6 +34,10 @@ typedef struct b3ManifoldConstraint
 	b3Vec3 rollingImpulse;
 	float tangentVelocity1;
 	float tangentVelocity2;
+	// Normal center: see b3ContactManifoldWide. Unused below two points.
+	b3Vec3 normalCenterA, normalCenterB;
+	float normalCenterBaseSeparation;
+	float normalCenterMass;
 } b3ManifoldConstraint;
 
 typedef struct b3ContactConstraint

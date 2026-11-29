@@ -254,6 +254,29 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 					cp->leverArm = b3Distance( cp->rA, centerA );
 				}
 
+				{
+					b3Vec3 sumA = b3Vec3_zero;
+					b3Vec3 sumB = b3Vec3_zero;
+					float sumBase = 0.0f;
+					for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+					{
+						b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+						sumA = b3Add( sumA, cp->rA );
+						sumB = b3Add( sumB, cp->rB );
+						sumBase += cp->baseSeparation;
+					}
+
+					float invCount = pointCount > 1 ? 1.0f / pointCount : 0.0f;
+					constraint->normalCenterA = b3MulSV( invCount, sumA );
+					constraint->normalCenterB = b3MulSV( invCount, sumB );
+					constraint->normalCenterBaseSeparation = invCount * sumBase;
+
+					b3Vec3 unA = b3Cross( constraint->normalCenterA, normal );
+					b3Vec3 unB = b3Cross( constraint->normalCenterB, normal );
+					float k = mA + mB + b3Dot( unA, b3MulMV( iA, unA ) ) + b3Dot( unB, b3MulMV( iB, unB ) );
+					constraint->normalCenterMass = pointCount > 1 && k > 0.0f ? 1.0f / k : 0.0f;
+				}
+
 				b3Vec3 rtA1 = b3Cross( centerA, tangent1 );
 				b3Vec3 rtA2 = b3Cross( centerA, tangent2 );
 				b3Vec3 rtB1 = b3Cross( centerB, tangent1 );
@@ -377,6 +400,67 @@ void b3WarmStartContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 	}
 }
 
+// See b3SolveNormalCenterW: the normal impulse at the manifold's normal center, shared alike by its
+// points and added to their accumulated impulses, solved before the points.
+static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3ContactConstraint* contactConstraint, b3Vec3 dp,
+								 b3Quat dqA, b3Quat dqB, float inv_h, bool soft, b3Softness softness, float contactSpeed,
+								 b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB )
+{
+	int pointCount = constraint->pointCount;
+	if ( pointCount < 2 )
+	{
+		return;
+	}
+
+	float totalImpulse = 0.0f;
+	float minImpulse = FLT_MAX;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		float impulse = constraint->points[pointIndex].normalImpulse;
+		totalImpulse += impulse;
+		minImpulse = b3MinFloat( minImpulse, impulse );
+	}
+
+	b3Vec3 normal = constraint->normal;
+	b3Vec3 rA = constraint->normalCenterA;
+	b3Vec3 rB = constraint->normalCenterB;
+	b3Vec3 ds = b3Add( dp, b3Sub( b3RotateVector( dqB, rB ), b3RotateVector( dqA, rA ) ) );
+	float s = b3Dot( ds, normal ) + constraint->normalCenterBaseSeparation;
+
+	float velocityBias, massScale = 1.0f, impulseScale = 0.0f;
+	if ( s > 0.0f )
+	{
+		velocityBias = s * inv_h;
+	}
+	else if ( soft )
+	{
+		velocityBias = b3MaxFloat( softness.massScale * softness.biasRate * s, -contactSpeed );
+		massScale = softness.massScale;
+		impulseScale = softness.impulseScale;
+	}
+	else
+	{
+		velocityBias = 0.0f;
+	}
+
+	b3Vec3 vrA = b3Add( *vA, b3Cross( *wA, rA ) );
+	b3Vec3 vrB = b3Add( *vB, b3Cross( *wB, rB ) );
+	float vn = b3Dot( b3Sub( vrB, vrA ), normal );
+	float centerImpulse = -constraint->normalCenterMass * ( massScale * vn + velocityBias ) - impulseScale * totalImpulse;
+	float share = b3MaxFloat( centerImpulse / pointCount, -minImpulse );
+
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		constraint->points[pointIndex].normalImpulse += share;
+	}
+
+	b3Vec3 P = b3MulSV( share * pointCount, normal );
+	*vA = b3MulSub( *vA, contactConstraint->invMassA, P );
+	*wA = b3Sub( *wA, b3MulMV( contactConstraint->invIA, b3Cross( rA, P ) ) );
+	*vB = b3MulAdd( *vB, contactConstraint->invMassB, P );
+	*wB = b3Add( *wB, b3MulMV( contactConstraint->invIB, b3Cross( rB, P ) ) );
+}
+
 // Merged normal and friction loops. This is much more stable for the Jenga stack.
 // Solve the non-penetration constraints with the soft bias. No friction and no restitution.
 void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
@@ -428,6 +512,9 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 
 			int pointCount = constraint->pointCount;
 			b3Vec3 normal = constraint->normal;
+
+			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, true, softness, contactSpeed, &vA, &wA, &vB,
+								 &wB );
 
 			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 			{
@@ -547,6 +634,9 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 
 			int pointCount = constraint->pointCount;
 			b3Vec3 normal = constraint->normal;
+
+			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, false, contactConstraint->softness, 0.0f, &vA,
+								 &wA, &vB, &wB );
 
 			float totalNormalImpulse = 0.0f;
 			float totalTwistLimit = 0.0f;
