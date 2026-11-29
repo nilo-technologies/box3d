@@ -2476,6 +2476,13 @@ typedef struct b3MeshDef
 	/// instances of this mesh.
 	uint8_t* materialIndices;
 
+	/// Optional triangle edge flags (b3MeshEdgeFlags), 1 per triangle, for the edges index1 to
+	/// index2, index2 to index3 and index3 to index1 as given. These are added to the flags
+	/// identifyEdges computes, so a caller can mark edges flat (or concave) where the surface
+	/// goes on outside this mesh, such as along the seam with a neighbouring mesh, or where
+	/// triangles meet without sharing vertices. Flat edges do not generate ghost collisions.
+	uint8_t* triangleFlags;
+
 	/// Tolerance for vertex welding in length units.
 	float weldTolerance;
 
