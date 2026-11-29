@@ -1775,3 +1775,87 @@ void B3_WIDE( b3StoreImpulses_MeshWide )( b3SolverBlock block, b3StepContext* co
 	b3StoreImpulsesW( block, context, workerIndex, context->wideMeshConstraints, context->wideMeshManifoldStarts, 0 );
 	b3TracyCZoneEnd( store_mesh_wide );
 }
+
+// Calls fcn for every contact point between an awake body with mass and a static body, in the
+// convex and mesh wide constraints. Run on one thread after the constraints are prepared.
+static void b3VisitStaticConstraintW( b3ContactConstraintWide* c, int manifoldCount, b3StaticPointFcn* fcn,
+									  void* fcnContext )
+{
+	b3ContactManifoldWide* manifolds = b3GetManifoldsW( c );
+	for ( int lane = 0; lane < B3_SIMD_WIDTH; ++lane )
+	{
+		const b3Contact* contact = c->contacts[lane];
+		int indexA = c->indexA[lane];
+		int indexB = c->indexB[lane];
+		if ( contact == NULL || ( indexA == 0 ) == ( indexB == 0 ) )
+		{
+			continue;
+		}
+
+		bool bodyIsA = indexB == 0;
+		float invMass = bodyIsA ? ( (const float*)&c->invMassA )[lane] : ( (const float*)&c->invMassB )[lane];
+		if ( invMass == 0.0f )
+		{
+			continue;
+		}
+
+		int bodyIndex = ( bodyIsA ? indexA : indexB ) - 1;
+		int laneManifoldCount = b3MinInt( contact->manifoldCount, manifoldCount );
+		for ( int manifoldIndex = 0; manifoldIndex < laneManifoldCount; ++manifoldIndex )
+		{
+			b3ContactManifoldWide* cm = manifolds + manifoldIndex;
+			b3Vec3 normal = {
+				( (const float*)&cm->normal.X )[lane],
+				( (const float*)&cm->normal.Y )[lane],
+				( (const float*)&cm->normal.Z )[lane],
+			};
+			b3Vec3 bodyNormal = bodyIsA ? b3Neg( normal ) : normal;
+
+			int pointCount = b3MinInt( contact->manifolds[manifoldIndex].pointCount, cm->pointCount );
+			bool firstOfManifold = true;
+			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+			{
+				b3ContactConstraintPointWide* cp = cm->points + pointIndex;
+				if ( ( (const float*)&cp->normalMasses )[lane] <= 0.0f )
+				{
+					continue;
+				}
+
+				b3Vec3 rA = {
+					( (const float*)&cp->anchorAs.X )[lane],
+					( (const float*)&cp->anchorAs.Y )[lane],
+					( (const float*)&cp->anchorAs.Z )[lane],
+				};
+				b3Vec3 rB = {
+					( (const float*)&cp->anchorBs.X )[lane],
+					( (const float*)&cp->anchorBs.Y )[lane],
+					( (const float*)&cp->anchorBs.Z )[lane],
+				};
+				b3Vec3 anchor = bodyIsA ? rA : rB;
+				b3Vec3 staticAnchor = bodyIsA ? rB : rA;
+				float baseSeparation =
+					( (const float*)&cp->baseSeparations )[lane] - b3Dot( bodyNormal, staticAnchor );
+				fcn( fcnContext, bodyIndex, bodyNormal, anchor, baseSeparation, (float*)&cp->normalImpulses + lane,
+					 firstOfManifold );
+				firstOfManifold = false;
+			}
+		}
+	}
+}
+
+void B3_WIDE( b3VisitStaticPoints )( b3StepContext* context, b3StaticPointFcn* fcn, void* fcnContext )
+{
+	for ( int wideIndex = 0; wideIndex < context->wideContactCount; ++wideIndex )
+	{
+		b3ContactConstraintWide* c = b3GetConstraintW( context->wideConstraints, NULL, wideIndex, 1 );
+		b3VisitStaticConstraintW( c, 1, fcn, fcnContext );
+	}
+
+	const int* manifoldStarts = context->wideMeshManifoldStarts;
+	int meshGroupCount = context->meshPrepareSpans[context->activeColorCount].start;
+	for ( int wideIndex = 0; wideIndex < meshGroupCount; ++wideIndex )
+	{
+		b3ContactConstraintWide* c = b3GetConstraintW( context->wideMeshConstraints, manifoldStarts, wideIndex, 0 );
+		b3VisitStaticConstraintW( c, manifoldStarts[wideIndex + 1] - manifoldStarts[wideIndex], fcn, fcnContext );
+	}
+}

@@ -66,6 +66,61 @@ void b3SolveContacts_Overflow( b3StepContext* context );
 void b3ApplyRestitution_Overflow( b3StepContext* context );
 void b3StoreImpulses_Overflow( b3StepContext* context );
 
+// The normal impulse an awake body takes at the center of its contact points with static bodies,
+// solved before its contacts so that those, solved one after another, do not tip a body that lands
+// flat on several shapes. Each point has a weight (see b3PrepareBodyCenters); the center is their
+// weighted mean: of the normals (from the static body to the awake one), of anchor × normal, of
+// anchor * normal^T (for the separation as the body turns), and of the separation at no motion less
+// normal · anchor.
+typedef struct b3BodyCenter
+{
+	b3Vec3 normal;
+	b3Vec3 torqueAxis;
+	b3Vec3 angularChange;
+	b3Matrix3 anchorNormal;
+	float baseSeparation;
+	float invMass;
+	float mass;
+	int bodyIndex;
+	int pointStart;
+	int pointCount;
+} b3BodyCenter;
+
+// A contact point between an awake body and a static body, as b3PrepareBodyCenters records them.
+typedef struct b3StaticPoint
+{
+	float* normalImpulse;
+	b3Vec3 normal;
+	b3Vec3 anchor;
+	float baseSeparation;
+	int bodyIndex;
+} b3StaticPoint;
+
+// An awake body's contact points with static bodies: their count, their manifolds' and the sum of
+// their normals.
+typedef struct b3BodyContactSum
+{
+	b3Vec3 normal;
+	int pointCount;
+	int manifoldCount;
+} b3BodyContactSum;
+
+// A contact point between an awake body and a static body, as b3PrepareBodyCenters gathers them:
+// the normal points from the static body to the awake one, the anchor is the awake body's, and the
+// base separation is the point's separation at no motion less normal · anchor. firstOfManifold
+// marks the first point visited of each manifold.
+typedef void b3StaticPointFcn( void* context, int bodyIndex, b3Vec3 normal, b3Vec3 anchor, float baseSeparation,
+							   float* normalImpulse, bool firstOfManifold );
+
+// Upper bound on the contact points b3PrepareBodyCenters may gather; sizes context->staticPoints,
+// bodyCenterImpulses, bodyCenterWeights and bodyCenterOrder.
+int b3GetBodyCenterPointBound( int wideContactCount, int meshSlotCount, int overflowManifoldCount, int simdWidth );
+void b3PrepareBodyCenters( b3StepContext* context );
+void b3SolveBodyCenters( b3StepContext* context, bool useBias );
+void b3VisitStaticPoints_Wide( b3StepContext* context, b3StaticPointFcn* fcn, void* fcnContext );
+void b3VisitStaticPointsW4( b3StepContext* context, b3StaticPointFcn* fcn, void* fcnContext );
+void b3VisitStaticPointsW8( b3StepContext* context, b3StaticPointFcn* fcn, void* fcnContext );
+
 void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context );
 void b3WarmStartContacts_Mesh( b3SolverBlock block, b3StepContext* context );
 void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context );
