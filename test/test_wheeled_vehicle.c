@@ -1340,6 +1340,71 @@ static int LoadSensitivityTest( void )
 	return 0;
 }
 
+// A full stop with ABS from a speed, on tires with this much slide speed grip
+static float SlideSpeedStop( float kmh, float slideSpeedGrip )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	def.assists.abs = true;
+	for ( int i = 0; i < def.wheelCount; ++i )
+	{
+		def.wheels[i].tire.slideSpeedGrip = slideSpeedGrip;
+	}
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
+	Step( worldId, 60 );
+
+	int maxGear = 0;
+	bool inOrder;
+	float time = AccelerateTo( worldId, wheeledVehicleId, kmh * KMH, 30.0f, &maxGear, &inOrder );
+	if ( time < 0.0f )
+	{
+		b3DestroyWorld( worldId );
+		return -1.0f;
+	}
+
+	b3Vec3 start = b3ToVec3( b3Body_GetPosition( chassisId ) );
+	b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .brake = 1.0f } );
+	float elapsed = 0.0f;
+	while ( b3WheeledVehicle_GetState( wheeledVehicleId ).speed > 0.05f && elapsed < 20.0f )
+	{
+		Step( worldId, 1 );
+		elapsed += VEHICLE_DT;
+	}
+
+	bool finite = WheeledVehicleIsFinite( wheeledVehicleId );
+	b3Vec3 end = b3ToVec3( b3Body_GetPosition( chassisId ) );
+	b3DestroyWorld( worldId );
+	return finite ? b3Distance( start, end ) : -1.0f;
+}
+
+// Grip that rises as the contact patch slides slower: off by default, and when on it helps a stop
+// from low speed more than one from high speed, because the patch slides slower there
+static int SlideSpeedGripTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	ENSURE( def.wheels[0].tire.slideSpeedGrip == 0.0f && def.wheels[0].tire.slideSpeedReference == 3.0f );
+
+	float fast[2] = { SlideSpeedStop( 100.0f, 0.0f ), SlideSpeedStop( 100.0f, 0.3f ) };
+	float slow[2] = { SlideSpeedStop( 40.0f, 0.0f ), SlideSpeedStop( 40.0f, 0.3f ) };
+	printf( "    braking with abs, plain and with 0.3 of slide speed grip: 100-0 km/h %.1f and %.1f m, 40-0 km/h %.2f and %.2f m\n",
+			fast[0], fast[1], slow[0], slow[1] );
+	ENSURE( fast[0] > 0.0f && fast[1] > 0.0f && slow[0] > 0.0f && slow[1] > 0.0f );
+
+	// More grip, shorter stops
+	ENSURE( fast[1] < fast[0] );
+	ENSURE( slow[1] < slow[0] );
+
+	// The slower stop gains the larger share
+	ENSURE( slow[1] / slow[0] < fast[1] / fast[0] );
+
+	// Never more than the whole gain: 30% more grip cannot shorten a stop by more than 1 / 1.3
+	ENSURE( slow[1] > 0.98f * slow[0] / 1.3f );
+	ENSURE( fast[1] > 0.98f * fast[0] / 1.3f );
+	return 0;
+}
+
 static float SlopeDrift( float angleDegrees, bool sideways, float handbrake )
 {
 	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
@@ -2623,6 +2688,7 @@ int WheeledVehicleTest( void )
 	RUN_SUBTEST( AbsBrakeBiasTest );
 	RUN_SUBTEST( BrakeSteerGripTest );
 	RUN_SUBTEST( LoadSensitivityTest );
+	RUN_SUBTEST( SlideSpeedGripTest );
 	RUN_SUBTEST( SlopeHoldTest );
 	RUN_SUBTEST( DynamicGroundTest );
 	RUN_SUBTEST( RampJumpTest );

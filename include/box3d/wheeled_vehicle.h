@@ -132,6 +132,22 @@ typedef struct b3WheeledVehicleTire
 	/// so a car standing still grips as its coefficients say and only the weight transfer changes.
 	float referenceLoad;
 
+	/// Extra grip while the contact patch slides slowly over the ground, as a fraction. Rubber grips
+	/// harder the slower it slides, so a tire has more grip in a hairpin than in a fast bend, and
+	/// more when it bites than when it spins or locks. Every friction coefficient is scaled by
+	/// 1 + slideSpeedGrip / (1 + (slideSpeed / slideSpeedReference)^2), where slideSpeed is how fast
+	/// the patch moves over the ground: the wheel's rim speed less its forward speed, and its
+	/// sideways speed, together. At 0.25 a tire that is not sliding grips a quarter harder than its
+	/// coefficients say, and one sliding at slideSpeedReference an eighth harder. The coefficients
+	/// themselves are what is left at high sliding speed. 0 is off: grip does not depend on speed.
+	/// At most 2.
+	float slideSpeedGrip;
+
+	/// The sliding speed at which half of slideSpeedGrip is left (m/s). At the peak slip angle the
+	/// patch slides at the car's speed times the sine of that angle (2.4 m/s at 36 km/h and 14
+	/// degrees, 6.7 m/s at 100 km/h), and at the peak slip ratio at the car's speed times that ratio.
+	float slideSpeedReference;
+
 	/// How rounded the friction curves are, from 0 to 1. At 0 each curve is straight lines between
 	/// its three points. At 1 it is a smooth curve through the same points, as on a real tire: grip
 	/// builds 1.5 times as fast from no slip, eases into the peak, and eases from the peak into the

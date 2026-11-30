@@ -109,6 +109,8 @@ b3WheeledVehicleWheelDef b3DefaultWheeledVehicleWheelDef( void )
 	def.tire.longitudinalRelaxationLength = 0.3f;
 	def.tire.loadSensitivity = 0.0f;
 	def.tire.referenceLoad = 0.0f;
+	def.tire.slideSpeedGrip = 0.0f;
+	def.tire.slideSpeedReference = 3.0f;
 	def.tire.curveRounding = 0.0f;
 	return def;
 }
@@ -294,6 +296,8 @@ static b3WheeledVehicleWheelDef b3SanitizeWheel( b3WheeledVehicleWheelDef w )
 	t->longitudinalRelaxationLength = b3SanitizeFloat( t->longitudinalRelaxationLength, 0.0f, 10.0f, 0.0f );
 	t->loadSensitivity = b3SanitizeFloat( t->loadSensitivity, 0.0f, 1.0f, 0.0f );
 	t->referenceLoad = b3SanitizeFloat( t->referenceLoad, 0.0f, 1e7f, 0.0f );
+	t->slideSpeedGrip = b3SanitizeFloat( t->slideSpeedGrip, 0.0f, 2.0f, 0.0f );
+	t->slideSpeedReference = b3SanitizeFloat( t->slideSpeedReference, 0.01f, 1000.0f, 3.0f );
 	t->curveRounding = b3SanitizeFloat( t->curveRounding, 0.0f, 1.0f, 0.0f );
 	return w;
 }
@@ -1238,6 +1242,24 @@ static float b3WheelCastCallback( b3ShapeId shapeId, b3Pos point, b3Vec3 normal,
 	return fraction;
 }
 
+// Grip against the speed the contact patch slides over the ground at, as a Stribeck curve has it:
+// rubber grips hardest when it barely slides and less the faster it does. The friction coefficients
+// scale by 1 + gain / (1 + (speed / reference)^2), so they are what is left at high sliding speed and
+// the gain is what comes on top with none. The speeds are along and across the wheel, so the
+// squared sliding speed needs no square root. No transcendental functions, for determinism.
+static float b3TireSlideSpeedScale( const b3WheeledVehicleTire* tire, float slideLong, float slideLat )
+{
+	float gain = tire->slideSpeedGrip;
+	if ( gain <= 0.0f )
+	{
+		return 1.0f;
+	}
+
+	float reference = tire->slideSpeedReference;
+	float r2 = reference * reference;
+	return 1.0f + gain * r2 / ( r2 + slideLong * slideLong + slideLat * slideLat );
+}
+
 // Load sensitivity, linear in the load as in the Magic Formula: the friction coefficients scale by
 // 1 - sensitivity * (load / reference - 1), so a tire grips less per newton as its load rises. The
 // force, scale * load, then peaks at a load ratio of (1 + k) / 2k; the ratio is capped there so more
@@ -2165,6 +2187,9 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		// reference is the static load on level ground, so the coefficients hold for a car at rest.
 		float ground = frame->groundScale * b3TireLoadScale( tire, load, wheel->sprungMass * gravity );
 		ground *= gripBoost;
+		// The patch slides at the rim speed less the forward speed along the wheel, and at the
+		// contact's own sideways speed across it
+		ground *= b3TireSlideSpeedScale( tire, slipSpeed, vLat );
 		float muY = ground * b3TireCurve( b3AbsFloat( wheel->slipAngle ), tire->lateralPeakAngle, tire->lateralPeakFriction,
 										  tire->lateralSlideAngle, tire->lateralSlideFriction, tire->curveRounding );
 
