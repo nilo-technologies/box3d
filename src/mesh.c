@@ -988,6 +988,9 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 		{
 			if ( count >= B3_MESH_STACK_SIZE - 2 )
 			{
+				b3Array_Destroy( tempTriangles );
+				b3Array_Destroy( tempMaterialIndices );
+				b3Array_Destroy( tempFlags );
 				return false;
 			}
 
