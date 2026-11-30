@@ -273,8 +273,14 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 						maxSeparation = b3MaxFloat( maxSeparation, separation );
 					}
 
-					// See b3PrepareConstraintW: only a manifold whose points lie level with each other.
-					bool level = maxSeparation - minSeparation < B3_LINEAR_SLOP;
+					// See b3PrepareConstraintW: only a manifold whose points lie about level with each other.
+					b3Vec3 meanA = b3MulSV( 1.0f / pointCount, sumA );
+					float reach = 0.0f;
+					for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+					{
+						reach = b3MaxFloat( reach, b3Distance( constraint->points[pointIndex].rA, meanA ) );
+					}
+					bool level = maxSeparation - minSeparation < b3MaxFloat( B3_LINEAR_SLOP, 0.1f * reach );
 
 					float invCount = pointCount > 1 ? 1.0f / pointCount : 0.0f;
 					constraint->normalCenterA = b3MulSV( invCount, sumA );
@@ -787,6 +793,67 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 	}
 }
 
+// See b3ApplyRestitutionCenterW: the restitution impulse at the manifold's normal center, shared
+// alike by its points, before them, when the manifold lands as a whole.
+static void b3ApplyRestitutionCenter( b3ManifoldConstraint* constraint, const b3ContactConstraint* contactConstraint,
+									  float restitution, float threshold, b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB )
+{
+	int pointCount = constraint->pointCount;
+	if ( restitution == 0.0f || pointCount < 2 || constraint->normalCenterMass == 0.0f )
+	{
+		return;
+	}
+
+	float totalCompression = 0.0f, totalRestitution = 0.0f, sumRelativeVelocity = 0.0f;
+	float minRelativeVelocity = FLT_MAX, maxRelativeVelocity = -FLT_MAX, minImpulse = FLT_MAX;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		const b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+		totalCompression += cp->totalNormalImpulse - cp->restitutionImpulse;
+		totalRestitution += cp->restitutionImpulse;
+		sumRelativeVelocity += cp->relativeVelocity;
+		minRelativeVelocity = b3MinFloat( minRelativeVelocity, cp->relativeVelocity );
+		maxRelativeVelocity = b3MaxFloat( maxRelativeVelocity, cp->relativeVelocity );
+		minImpulse = b3MinFloat( minImpulse, cp->normalImpulse );
+	}
+
+	float relativeVelocity = sumRelativeVelocity / pointCount;
+	bool together = maxRelativeVelocity - minRelativeVelocity < -0.01f * relativeVelocity;
+	if ( relativeVelocity >= -threshold || totalCompression <= 0.0f || together == false )
+	{
+		return;
+	}
+
+	b3Vec3 normal = constraint->normal;
+	b3Vec3 rA = constraint->normalCenterA;
+	b3Vec3 rB = constraint->normalCenterB;
+	b3Vec3 vrA = b3Add( *vA, b3Cross( *wA, rA ) );
+	b3Vec3 vrB = b3Add( *vB, b3Cross( *wB, rB ) );
+	float vn = b3Dot( b3Sub( vrB, vrA ), normal );
+
+	float impulse = -constraint->normalCenterMass * ( vn + restitution * relativeVelocity );
+	impulse = b3MaxFloat( impulse, -minImpulse * pointCount );
+	float approachImpulse = b3MinFloat( b3MaxFloat( -constraint->normalCenterMass * vn, 0.0f ), b3MaxFloat( impulse, 0.0f ) );
+	float allowance = restitution * ( totalCompression + approachImpulse ) - totalRestitution;
+	impulse = b3MinFloat( impulse, approachImpulse + b3MaxFloat( allowance, 0.0f ) );
+
+	float share = impulse / pointCount;
+	float restitutionShare = ( impulse - approachImpulse ) / pointCount;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+		cp->normalImpulse += share;
+		cp->restitutionImpulse += restitutionShare;
+		cp->totalNormalImpulse += share;
+	}
+
+	b3Vec3 P = b3MulSV( impulse, normal );
+	*vA = b3MulSub( *vA, contactConstraint->invMassA, P );
+	*wA = b3Sub( *wA, b3MulMV( contactConstraint->invIA, b3Cross( rA, P ) ) );
+	*vB = b3MulAdd( *vB, contactConstraint->invMassB, P );
+	*wB = b3Add( *wB, b3MulMV( contactConstraint->invIB, b3Cross( rB, P ) ) );
+}
+
 void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
 {
 	b3TracyCZoneNC( restitution_mesh, "Restitution Mesh", b3_colorViolet, true );
@@ -843,6 +910,18 @@ void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
 			int pointCount = constraint->pointCount;
 			b3Vec3 normal = constraint->normal;
 
+			b3ApplyRestitutionCenter( constraint, contactConstraint, restitution, threshold, &vA, &wA, &vB, &wB );
+
+			// See b3ApplyRestitutionW: a manifold with a normal center bounces within its pooled
+			// Poisson allowance.
+			bool pooled = constraint->normalCenterMass > 0.0f;
+			float pooledCompression = 0.0f, pooledRestitution = 0.0f;
+			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+			{
+				pooledCompression += constraint->points[pointIndex].totalNormalImpulse - constraint->points[pointIndex].restitutionImpulse;
+				pooledRestitution += constraint->points[pointIndex].restitutionImpulse;
+			}
+
 			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 			{
 				b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
@@ -851,7 +930,8 @@ void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
 				b3Vec3 rB = cp->rB;
 
 				// The total normal impulse is 0 for speculative points.
-				float compressionImpulse = cp->totalNormalImpulse - cp->restitutionImpulse;
+				float compressionImpulse = pooled ? pooledCompression : cp->totalNormalImpulse - cp->restitutionImpulse;
+				float restitutionImpulse = pooled ? pooledRestitution : cp->restitutionImpulse;
 				bool armed = restitution > 0.0f && cp->relativeVelocity < -threshold && compressionImpulse > 0.0f;
 
 				float velocityBias;
@@ -881,13 +961,15 @@ void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
 				if ( armed )
 				{
 					// Poisson kinetic restitution guarantees no energy gain.
-					float allowance = restitution * ( compressionImpulse + approachImpulse ) - cp->restitutionImpulse;
+					float allowance = restitution * ( compressionImpulse + approachImpulse ) - restitutionImpulse;
 					impulse = b3MinFloat( impulse, approachImpulse + b3MaxFloat( allowance, 0.0f ) );
 				}
 
 				cp->normalImpulse += impulse;
 				cp->restitutionImpulse += impulse - approachImpulse;
 				cp->totalNormalImpulse += impulse;
+				pooledRestitution += impulse - approachImpulse;
+				pooledCompression += approachImpulse;
 
 				b3Vec3 P = b3MulSV( impulse, normal );
 				vA = b3MulSub( vA, mA, P );

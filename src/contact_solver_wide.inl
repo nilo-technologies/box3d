@@ -867,9 +867,22 @@ B3_FORCE_INLINE bool b3PrepareConstraintW( b3ContactConstraintWide* c, b3Contact
 				sumBase = b3AddW( sumBase, cp->baseSeparations );
 			}
 
-			// Only a manifold whose points lie level with each other, as a face landing flat: the center
-			// of a face meeting the ground at an angle sits off the points that touch.
-			b3FloatW level = b3LessThanW( b3SubW( maxSeparation, minSeparation ), b3SplatW( B3_LINEAR_SLOP ) );
+			// Only a manifold whose points lie about level with each other, as a face landing flat: the
+			// center of a face meeting the ground at an angle sits off the points that touch. Level is
+			// within the linear slop, or a tenth of the points' reach from their center, so a face
+			// landing a few degrees off flat still counts.
+			b3FloatW meanWeight = b3DivW( oneW, b3MaxW( pointCountW, oneW ) );
+			b3Vec3W meanA = b3MulSVW( meanWeight, sumA );
+			b3FloatW reach = zeroW;
+			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+			{
+				b3ContactConstraintPointWide* cp = cm->points + pointIndex;
+				b3FloatW pointMask = b3GreaterThanW( pointCountW, b3SplatW( (float)pointIndex ) );
+				b3Vec3W d = b3SubVW( cp->anchorAs, meanA );
+				reach = b3MaxW( reach, b3BlendW( zeroW, b3SqrtW( b3DotW( d, d ) ), pointMask ) );
+			}
+			b3FloatW tolerance = b3MaxW( b3SplatW( B3_LINEAR_SLOP ), b3MulW( b3SplatW( 0.1f ), reach ) );
+			b3FloatW level = b3LessThanW( b3SubW( maxSeparation, minSeparation ), tolerance );
 			b3FloatW several = b3AndW( b3GreaterThanW( pointCountW, oneW ), level );
 			b3FloatW invCount = b3BlendW( zeroW, b3DivW( oneW, b3MaxW( pointCountW, oneW ) ), several );
 			b3Vec3W nA = b3MulSVW( invCount, sumA );
@@ -1507,6 +1520,83 @@ B3_FORCE_INLINE void b3SolveContactsW( b3SolverBlock block, b3StepContext* conte
 	}
 }
 
+// The restitution impulse at a manifold's normal center, shared alike by its points and solved
+// before them, as b3SolveNormalCenterW does for the normal impulse. Each point's bounce is capped by
+// its own compression; the normal center shares the compression alike among the points, while
+// solved one after another they would take the bounce unevenly, so a box landing flat ended with a
+// corner at its cap and spinning. The center bounces the manifold as a whole, capped by the
+// manifold's compression, and the points correct only what is left. Lanes with no center, not
+// armed, or whose points close at different speeds take nothing.
+B3_FORCE_INLINE void b3ApplyRestitutionCenterW( b3ContactManifoldWide* cm, b3BodyStateW* bA, b3BodyStateW* bB,
+											   b3FloatW restitution, b3FloatW negRestitutionThreshold, b3FloatW invMassA,
+											   b3FloatW invMassB )
+{
+	b3FloatW zeroW = b3ZeroW();
+	b3FloatW totalCompression = zeroW;
+	b3FloatW totalRestitution = zeroW;
+	b3FloatW sumRelativeVelocity = zeroW;
+	b3FloatW minRelativeVelocity = b3SplatW( FLT_MAX );
+	b3FloatW maxRelativeVelocity = b3SplatW( -FLT_MAX );
+	b3FloatW minImpulse = b3SplatW( FLT_MAX );
+	for ( int pointIndex = 0; pointIndex < cm->pointCount; ++pointIndex )
+	{
+		const b3ContactConstraintPointWide* cp = cm->points + pointIndex;
+		b3FloatW valid = b3GreaterThanW( cp->normalMasses, zeroW );
+		totalCompression = b3AddW( totalCompression, b3BlendW( zeroW, b3SubW( cp->totalNormalImpulses, cp->restitutionImpulses ), valid ) );
+		totalRestitution = b3AddW( totalRestitution, b3BlendW( zeroW, cp->restitutionImpulses, valid ) );
+		sumRelativeVelocity = b3AddW( sumRelativeVelocity, b3BlendW( zeroW, cp->relativeVelocities, valid ) );
+		minRelativeVelocity = b3MinW( minRelativeVelocity, b3BlendW( minRelativeVelocity, cp->relativeVelocities, valid ) );
+		maxRelativeVelocity = b3MaxW( maxRelativeVelocity, b3BlendW( maxRelativeVelocity, cp->relativeVelocities, valid ) );
+		minImpulse = b3MinW( minImpulse, b3BlendW( minImpulse, cp->normalImpulses, valid ) );
+	}
+
+	// Only a manifold that lands as a whole: its points closing at one speed, as a body landing flat
+	// with no spin. A turning landing is left to the points, each bounced by its own compression.
+	b3FloatW relativeVelocity = b3MulW( sumRelativeVelocity, cm->invPointCount );
+	b3FloatW together = b3LessThanW( b3SubW( maxRelativeVelocity, minRelativeVelocity ),
+									 b3MulW( b3SplatW( 0.01f ), b3NegW( relativeVelocity ) ) );
+	b3FloatW armed = b3AndW( b3AndW( b3GreaterThanW( restitution, zeroW ), b3LessThanW( relativeVelocity, negRestitutionThreshold ) ),
+							 b3AndW( b3GreaterThanW( totalCompression, zeroW ), b3GreaterThanW( cm->normalCenterMass, zeroW ) ) );
+	armed = b3AndW( armed, together );
+	if ( b3AnyTrueW( armed ) == false )
+	{
+		return;
+	}
+
+	b3Vec3W rA = cm->normalCenterA;
+	b3Vec3W rB = cm->normalCenterB;
+	b3Vec3W vrA = b3AddVW( bA->v, b3CrossW( bA->w, rA ) );
+	b3Vec3W vrB = b3AddVW( bB->v, b3CrossW( bB->w, rB ) );
+	b3FloatW vn = b3DotW( b3SubVW( vrB, vrA ), cm->normal );
+
+	b3FloatW impulse = b3NegW( b3MulW( cm->normalCenterMass, b3AddW( vn, b3MulW( restitution, relativeVelocity ) ) ) );
+	impulse = b3MaxW( impulse, b3NegW( b3MulW( minImpulse, cm->normalCenterCount ) ) );
+
+	// Poisson kinetic restitution over the manifold: no energy gain.
+	b3FloatW approachImpulse = b3MinW( b3MaxW( b3NegW( b3MulW( cm->normalCenterMass, vn ) ), zeroW ), b3MaxW( impulse, zeroW ) );
+	b3FloatW allowance = b3SubW( b3MulW( restitution, b3AddW( totalCompression, approachImpulse ) ), totalRestitution );
+	impulse = b3MinW( impulse, b3AddW( approachImpulse, b3MaxW( allowance, zeroW ) ) );
+	impulse = b3BlendW( zeroW, impulse, armed );
+	approachImpulse = b3BlendW( zeroW, approachImpulse, armed );
+
+	b3FloatW share = b3MulW( impulse, cm->invPointCount );
+	b3FloatW restitutionShare = b3MulW( b3SubW( impulse, approachImpulse ), cm->invPointCount );
+	for ( int pointIndex = 0; pointIndex < cm->pointCount; ++pointIndex )
+	{
+		b3ContactConstraintPointWide* cp = cm->points + pointIndex;
+		b3FloatW valid = b3GreaterThanW( cp->normalMasses, zeroW );
+		cp->normalImpulses = b3AddW( cp->normalImpulses, b3BlendW( zeroW, share, valid ) );
+		cp->restitutionImpulses = b3AddW( cp->restitutionImpulses, b3BlendW( zeroW, restitutionShare, valid ) );
+		cp->totalNormalImpulses = b3AddW( cp->totalNormalImpulses, b3BlendW( zeroW, share, valid ) );
+	}
+
+	b3Vec3W P = b3MulSVW( impulse, cm->normal );
+	bA->v = b3MulSubSVW( bA->v, invMassA, P );
+	bA->w = b3MulSubSVW( bA->w, impulse, cm->normalCenterGA );
+	bB->v = b3MulAddSVW( bB->v, invMassB, P );
+	bB->w = b3MulAddSVW( bB->w, impulse, cm->normalCenterGB );
+}
+
 B3_FORCE_INLINE void b3ApplyRestitutionW( b3SolverBlock block, b3StepContext* context, void* base, const int* manifoldStarts,
 										  int fixedManifoldCount )
 {
@@ -1543,6 +1633,22 @@ B3_FORCE_INLINE void b3ApplyRestitutionW( b3SolverBlock block, b3StepContext* co
 			b3Vec3W normalA = b3InvRotateVectorW( bA.dq, cm->normal );
 			b3Vec3W normalB = b3InvRotateVectorW( bB.dq, cm->normal );
 
+			b3ApplyRestitutionCenterW( cm, &bA, &bB, c->restitution, negRestitutionThreshold, c->invMassA, c->invMassB );
+
+			// A manifold with a normal center shared its normal impulse among its points alike, so its
+			// compression is the manifold's, not each point's: the points bounce within the manifold's
+			// Poisson allowance, pooled.
+			b3FloatW pooled = b3GreaterThanW( cm->normalCenterCount, zeroW );
+			b3FloatW pooledCompression = zeroW;
+			b3FloatW pooledRestitution = zeroW;
+			for ( int pointIndex = 0; pointIndex < cm->pointCount; ++pointIndex )
+			{
+				const b3ContactConstraintPointWide* cp = cm->points + pointIndex;
+				b3FloatW valid = b3GreaterThanW( cp->normalMasses, zeroW );
+				pooledCompression = b3AddW( pooledCompression, b3BlendW( zeroW, b3SubW( cp->totalNormalImpulses, cp->restitutionImpulses ), valid ) );
+				pooledRestitution = b3AddW( pooledRestitution, b3BlendW( zeroW, cp->restitutionImpulses, valid ) );
+			}
+
 			// Read the point count rather than put on stack to avoid register spills.
 			for ( int pointIndex = 0; pointIndex < cm->pointCount; ++pointIndex )
 			{
@@ -1557,6 +1663,8 @@ B3_FORCE_INLINE void b3ApplyRestitutionW( b3SolverBlock block, b3StepContext* co
 				b3FloatW normalMass = propagate ? cp->normalMasses : b3BlendW( zeroW, cp->normalMasses, restitutionMask );
 
 				b3FloatW compressionImpulse = b3SubW( cp->totalNormalImpulses, cp->restitutionImpulses );
+				compressionImpulse = b3BlendW( compressionImpulse, pooledCompression, pooled );
+				b3FloatW restitutionImpulse = b3BlendW( cp->restitutionImpulses, pooledRestitution, pooled );
 				b3FloatW armed =
 					b3AndW( b3AndW( restitutionMask, b3LessThanW( cp->relativeVelocities, negRestitutionThreshold ) ),
 							b3GreaterThanW( compressionImpulse, zeroW ) );
@@ -1576,12 +1684,14 @@ B3_FORCE_INLINE void b3ApplyRestitutionW( b3SolverBlock block, b3StepContext* co
 				b3FloatW approachImpulse =
 					b3MinW( b3MaxW( b3NegW( b3MulW( normalMass, vn ) ), zeroW ), b3MaxW( impulse, zeroW ) );
 				b3FloatW allowance =
-					b3SubW( b3MulW( c->restitution, b3AddW( compressionImpulse, approachImpulse ) ), cp->restitutionImpulses );
+					b3SubW( b3MulW( c->restitution, b3AddW( compressionImpulse, approachImpulse ) ), restitutionImpulse );
 				b3FloatW maxImpulse = b3AddW( approachImpulse, b3MaxW( allowance, zeroW ) );
 				impulse = b3BlendW( impulse, b3MinW( impulse, maxImpulse ), armed );
 
 				cp->normalImpulses = b3AddW( cp->normalImpulses, impulse );
 				cp->restitutionImpulses = b3AddW( cp->restitutionImpulses, b3SubW( impulse, approachImpulse ) );
+				pooledRestitution = b3AddW( pooledRestitution, b3SubW( impulse, approachImpulse ) );
+				pooledCompression = b3AddW( pooledCompression, approachImpulse );
 				cp->totalNormalImpulses = b3AddW( cp->totalNormalImpulses, impulse );
 
 				b3Vec3W P = b3MulSVW( impulse, cm->normal );
