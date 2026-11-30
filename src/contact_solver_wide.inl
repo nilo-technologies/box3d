@@ -746,6 +746,8 @@ B3_FORCE_INLINE bool b3PrepareConstraintW( b3ContactConstraintWide* c, b3Contact
 		b3Vec3W centerA = { zeroW, zeroW, zeroW };
 		b3Vec3W centerB = { zeroW, zeroW, zeroW };
 		b3FloatW totalFrictionWeight = zeroW;
+		b3FloatW minSeparation = b3SplatW( FLT_MAX );
+		b3FloatW maxSeparation = b3SplatW( -FLT_MAX );
 
 		for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 		{
@@ -782,6 +784,8 @@ B3_FORCE_INLINE bool b3PrepareConstraintW( b3ContactConstraintWide* c, b3Contact
 			rB.Z = b3BlendW( zeroW, rB.Z, pointMask );
 			separation = b3BlendW( zeroW, separation, pointMask );
 			normalImpulse = b3BlendW( zeroW, normalImpulse, pointMask );
+			minSeparation = b3BlendW( minSeparation, b3MinW( minSeparation, separation ), pointMask );
+			maxSeparation = b3BlendW( maxSeparation, b3MaxW( maxSeparation, separation ), pointMask );
 
 			// C0 friction center decay. Needed to prevent spinning top drift (GyroscopicPrecession sample).
 			// See details in b3PrepareContacts_Mesh. This code should stay in sync.
@@ -863,7 +867,10 @@ B3_FORCE_INLINE bool b3PrepareConstraintW( b3ContactConstraintWide* c, b3Contact
 				sumBase = b3AddW( sumBase, cp->baseSeparations );
 			}
 
-			b3FloatW several = b3GreaterThanW( pointCountW, oneW );
+			// Only a manifold whose points lie level with each other, as a face landing flat: the center
+			// of a face meeting the ground at an angle sits off the points that touch.
+			b3FloatW level = b3LessThanW( b3SubW( maxSeparation, minSeparation ), b3SplatW( B3_LINEAR_SLOP ) );
+			b3FloatW several = b3AndW( b3GreaterThanW( pointCountW, oneW ), level );
 			b3FloatW invCount = b3BlendW( zeroW, b3DivW( oneW, b3MaxW( pointCountW, oneW ) ), several );
 			b3Vec3W nA = b3MulSVW( invCount, sumA );
 			b3Vec3W nB = b3MulSVW( invCount, sumB );

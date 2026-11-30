@@ -261,13 +261,20 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 					b3Vec3 sumA = b3Vec3_zero;
 					b3Vec3 sumB = b3Vec3_zero;
 					float sumBase = 0.0f;
+					float minSeparation = FLT_MAX, maxSeparation = -FLT_MAX;
 					for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 					{
 						b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
 						sumA = b3Add( sumA, cp->rA );
 						sumB = b3Add( sumB, cp->rB );
 						sumBase += cp->baseSeparation;
+						float separation = cp->baseSeparation + b3Dot( b3Sub( cp->rB, cp->rA ), normal );
+						minSeparation = b3MinFloat( minSeparation, separation );
+						maxSeparation = b3MaxFloat( maxSeparation, separation );
 					}
+
+					// See b3PrepareConstraintW: only a manifold whose points lie level with each other.
+					bool level = maxSeparation - minSeparation < B3_LINEAR_SLOP;
 
 					float invCount = pointCount > 1 ? 1.0f / pointCount : 0.0f;
 					constraint->normalCenterA = b3MulSV( invCount, sumA );
@@ -277,7 +284,7 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 					b3Vec3 unA = b3Cross( constraint->normalCenterA, normal );
 					b3Vec3 unB = b3Cross( constraint->normalCenterB, normal );
 					float k = mA + mB + b3Dot( unA, b3MulMV( iA, unA ) ) + b3Dot( unB, b3MulMV( iB, unB ) );
-					constraint->normalCenterMass = pointCount > 1 && k > 0.0f ? 1.0f / k : 0.0f;
+					constraint->normalCenterMass = pointCount > 1 && level && k > 0.0f ? 1.0f / k : 0.0f;
 				}
 
 				b3Vec3 rtA1 = b3Cross( centerA, tangent1 );
@@ -410,7 +417,7 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 								 b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB )
 {
 	int pointCount = constraint->pointCount;
-	if ( pointCount < 2 )
+	if ( pointCount < 2 || constraint->normalCenterMass == 0.0f )
 	{
 		return;
 	}
