@@ -236,6 +236,21 @@ typedef struct b3StepContext
 	b3MeshPrepareSpan* meshPrepareSpans;
 	b3JointPrepareSpan* jointPrepareSpans;
 
+	// See b3PrepareBodyCenters. Room for one center and one contact sum an awake body
+	// (bodyCenterCapacity), each awake body's center or B3_NULL_INDEX, the static contact points
+	// recorded, and per point of a center its record's index, accumulated normal impulse and weight.
+	struct b3BodyCenter* bodyCenters;
+	struct b3BodyContactSum* bodyContactSums;
+	int* bodyCenterIndices;
+	int* bodyCenterFilled;
+	struct b3StaticPoint* staticPoints;
+	int* bodyCenterOrder;
+	float** bodyCenterImpulses;
+	float* bodyCenterWeights;
+	int bodyCenterCapacity;
+	int bodyCenterCount;
+	int staticPointCount;
+
 	int activeColorCount;
 	int workerCount;
 

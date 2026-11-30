@@ -313,6 +313,169 @@ static int MeshClockWiseStrideWeld( void )
 	return 0;
 }
 
+// Distinct flags a caller might give each valley triangle, so a flag that lands on the wrong
+// triangle or the wrong edge shows up.
+static void MakeValleyFlags( uint8_t* flags )
+{
+	flags[0] = b3_flatEdge1;
+	flags[1] = b3_concaveEdge2 | b3_inverseConcaveEdge3;
+	flags[2] = b3_concaveEdge1 | b3_flatEdge3;
+	flags[3] = b3_inverseConcaveEdge1 | b3_concaveEdge3;
+}
+
+// The same edge flags for a triangle whose winding is reversed: swapping index2 and index3 turns
+// edge 1 into edge 3, and concave is then seen from the other side.
+static uint8_t ReverseWindingFlags( uint8_t flags )
+{
+	int concave = ( flags & b3_concaveEdge1 ) << 2 | ( flags & b3_concaveEdge2 ) | ( flags & b3_concaveEdge3 ) >> 2;
+	int inverse = ( flags & b3_inverseConcaveEdge1 ) << 2 | ( flags & b3_inverseConcaveEdge2 ) |
+				  ( flags & b3_inverseConcaveEdge3 ) >> 2;
+	return (uint8_t)( concave << 4 | inverse >> 4 );
+}
+
+// The baked triangle with these indices in this order, or -1. Baking sorts the triangles.
+static int FindTriangle( const b3MeshData* mesh, int32_t index1, int32_t index2, int32_t index3 )
+{
+	const b3MeshTriangle* triangles = b3GetMeshTriangles( mesh );
+	for ( int i = 0; i < mesh->triangleCount; ++i )
+	{
+		if ( triangles[i].index1 == index1 && triangles[i].index2 == index2 && triangles[i].index3 == index3 )
+		{
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+// The caller's edge flags stay with their triangle through the sort, and are added to what
+// identifyEdges finds
+static int MeshTriangleFlags( void )
+{
+	b3Vec3 vertices[VALLEY_VERTEX_COUNT];
+	int32_t indices[3 * VALLEY_TRIANGLE_COUNT];
+	MakeValley( vertices, indices );
+
+	uint8_t given[VALLEY_TRIANGLE_COUNT];
+	MakeValleyFlags( given );
+
+	// The flags alone
+	b3MeshDef def = MakeValleyDef( vertices, indices );
+	def.identifyEdges = false;
+	def.triangleFlags = given;
+	b3MeshData* mesh = b3CreateMesh( &def, NULL, 0 );
+	ENSURE( mesh != NULL );
+
+	// No flags and no edge identification leaves every flag clear
+	b3MeshDef bareDef = MakeValleyDef( vertices, indices );
+	bareDef.identifyEdges = false;
+	b3MeshData* bareMesh = b3CreateMesh( &bareDef, NULL, 0 );
+	ENSURE( bareMesh != NULL );
+
+	// Edge identification alone, and with the flags
+	b3MeshDef identifiedDef = MakeValleyDef( vertices, indices );
+	b3MeshData* identifiedMesh = b3CreateMesh( &identifiedDef, NULL, 0 );
+	ENSURE( identifiedMesh != NULL );
+
+	b3MeshDef bothDef = MakeValleyDef( vertices, indices );
+	bothDef.triangleFlags = given;
+	b3MeshData* bothMesh = b3CreateMesh( &bothDef, NULL, 0 );
+	ENSURE( bothMesh != NULL );
+
+	bool anyIdentified = false;
+	for ( int i = 0; i < VALLEY_TRIANGLE_COUNT; ++i )
+	{
+		int32_t i1 = indices[3 * i + 0];
+		int32_t i2 = indices[3 * i + 1];
+		int32_t i3 = indices[3 * i + 2];
+
+		int index = FindTriangle( mesh, i1, i2, i3 );
+		ENSURE( index != -1 );
+		ENSURE( b3GetMeshFlags( mesh )[index] == given[i] );
+
+		int bareIndex = FindTriangle( bareMesh, i1, i2, i3 );
+		ENSURE( bareIndex != -1 );
+		ENSURE( b3GetMeshFlags( bareMesh )[bareIndex] == 0 );
+
+		int identifiedIndex = FindTriangle( identifiedMesh, i1, i2, i3 );
+		int bothIndex = FindTriangle( bothMesh, i1, i2, i3 );
+		ENSURE( identifiedIndex != -1 );
+		ENSURE( bothIndex != -1 );
+
+		uint8_t identified = b3GetMeshFlags( identifiedMesh )[identifiedIndex];
+		anyIdentified = anyIdentified || identified != 0;
+		ENSURE( b3GetMeshFlags( bothMesh )[bothIndex] == ( identified | given[i] ) );
+	}
+
+	ENSURE( anyIdentified );
+
+	b3DestroyMesh( bothMesh );
+	b3DestroyMesh( identifiedMesh );
+	b3DestroyMesh( bareMesh );
+	b3DestroyMesh( mesh );
+	return 0;
+}
+
+// Clockwise input gives its flags for its own edges, and must bake to the same mesh as counter
+// clockwise input with the same edges flagged
+static int MeshTriangleFlagsClockWise( void )
+{
+	b3Vec3 vertices[VALLEY_VERTEX_COUNT];
+	int32_t indices[3 * VALLEY_TRIANGLE_COUNT];
+	MakeValley( vertices, indices );
+
+	uint8_t given[VALLEY_TRIANGLE_COUNT];
+	MakeValleyFlags( given );
+
+	int32_t reversed[3 * VALLEY_TRIANGLE_COUNT];
+	memcpy( reversed, indices, sizeof( indices ) );
+	ReverseWinding( reversed, VALLEY_TRIANGLE_COUNT );
+
+	uint8_t reversedGiven[VALLEY_TRIANGLE_COUNT];
+	for ( int i = 0; i < VALLEY_TRIANGLE_COUNT; ++i )
+	{
+		reversedGiven[i] = ReverseWindingFlags( given[i] );
+	}
+
+	// Edge 1 of a reversed triangle is edge 3 of the baked one, seen from the other side
+	ENSURE( ReverseWindingFlags( b3_concaveEdge1 ) == b3_inverseConcaveEdge3 );
+	ENSURE( ReverseWindingFlags( b3_inverseConcaveEdge3 ) == b3_concaveEdge1 );
+	ENSURE( ReverseWindingFlags( b3_concaveEdge2 ) == b3_inverseConcaveEdge2 );
+	ENSURE( ReverseWindingFlags( b3_flatEdge1 ) == b3_flatEdge3 );
+	ENSURE( ReverseWindingFlags( b3_flatEdge2 ) == b3_flatEdge2 );
+
+	for ( int identifyEdges = 0; identifyEdges < 2; ++identifyEdges )
+	{
+		b3MeshDef ccwDef = MakeValleyDef( vertices, indices );
+		ccwDef.identifyEdges = identifyEdges != 0;
+		ccwDef.triangleFlags = given;
+		b3MeshData* ccwMesh = b3CreateMesh( &ccwDef, NULL, 0 );
+		ENSURE( ccwMesh != NULL );
+
+		b3MeshDef cwDef = MakeValleyDef( vertices, reversed );
+		cwDef.identifyEdges = identifyEdges != 0;
+		cwDef.clockWiseWinding = true;
+		cwDef.triangleFlags = reversedGiven;
+		b3MeshData* cwMesh = b3CreateMesh( &cwDef, NULL, 0 );
+		ENSURE( cwMesh != NULL );
+
+		ENSURE( FacesUp( cwMesh ) );
+		ENSURE( MeshesMatch( ccwMesh, cwMesh ) );
+
+		for ( int i = 0; i < VALLEY_TRIANGLE_COUNT; ++i )
+		{
+			int index = FindTriangle( cwMesh, indices[3 * i + 0], indices[3 * i + 1], indices[3 * i + 2] );
+			ENSURE( index != -1 );
+			ENSURE( ( b3GetMeshFlags( cwMesh )[index] & given[i] ) == given[i] );
+		}
+
+		b3DestroyMesh( cwMesh );
+		b3DestroyMesh( ccwMesh );
+	}
+
+	return 0;
+}
+
 // The built in creators fill their own def, so a missed stride shows up here
 static int MeshCreators( void )
 {
@@ -349,6 +512,8 @@ int MeshTest( void )
 	RUN_SUBTEST( MeshClockWise );
 	RUN_SUBTEST( MeshClockWiseIgnored );
 	RUN_SUBTEST( MeshClockWiseStrideWeld );
+	RUN_SUBTEST( MeshTriangleFlags );
+	RUN_SUBTEST( MeshTriangleFlagsClockWise );
 	RUN_SUBTEST( MeshCreators );
 
 	return 0;

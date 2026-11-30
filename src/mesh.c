@@ -963,6 +963,7 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 {
 	b3MeshTriangle* triangles = b3GetMeshTrianglesWrite( mesh );
 	uint8_t* materialIndices = b3GetMeshMaterialIndicesWrite( mesh );
+	uint8_t* flags = b3GetMeshFlagsWrite( mesh );
 
 	// Sort triangles in depth-first-order
 	int offset = 0;
@@ -971,6 +972,9 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 
 	b3Array( uint8_t ) tempMaterialIndices;
 	b3Array_CreateN( tempMaterialIndices, mesh->triangleCount );
+
+	b3Array( uint8_t ) tempFlags;
+	b3Array_CreateN( tempFlags, mesh->triangleCount );
 
 	int count = 0;
 	b3MeshNode* stack[B3_MESH_STACK_SIZE];
@@ -984,6 +988,9 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 		{
 			if ( count >= B3_MESH_STACK_SIZE - 2 )
 			{
+				b3Array_Destroy( tempTriangles );
+				b3Array_Destroy( tempMaterialIndices );
+				b3Array_Destroy( tempFlags );
 				return false;
 			}
 
@@ -1000,6 +1007,7 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 				int index = triangleOffset + triangle;
 				b3Array_Push( tempTriangles, triangles[index] );
 				b3Array_Push( tempMaterialIndices, materialIndices[index] );
+				b3Array_Push( tempFlags, flags[index] );
 			}
 
 			node->triangleOffset = offset;
@@ -1014,9 +1022,11 @@ static bool b3SortMeshTriangles( b3MeshData* mesh )
 	// Copy sorted triangle array back to tree
 	memcpy( triangles, tempTriangles.data, mesh->triangleCount * sizeof( b3MeshTriangle ) );
 	memcpy( materialIndices, tempMaterialIndices.data, mesh->triangleCount * sizeof( uint8_t ) );
+	memcpy( flags, tempFlags.data, mesh->triangleCount * sizeof( uint8_t ) );
 
 	b3Array_Destroy( tempTriangles );
 	b3Array_Destroy( tempMaterialIndices );
+	b3Array_Destroy( tempFlags );
 
 	return true;
 }
@@ -1787,6 +1797,21 @@ b3MeshData* b3CreateMesh( const b3MeshDef* def, int* degenerateTriangleIndices, 
 		triangles[index].index2 = indices.data[i2];
 		triangles[index].index3 = indices.data[i3];
 		flags[index] = 0;
+
+		// Copy the caller's edge flags. Clockwise winding swaps index2 and index3, which turns
+		// edge 1 into edge 3 and the normal over, so concave is then seen from the other side.
+		if ( def->triangleFlags != NULL )
+		{
+			int given = def->triangleFlags[primitive.triangleIndex];
+			if ( clockWise )
+			{
+				int concave = ( given & b3_concaveEdge1 ) << 2 | ( given & b3_concaveEdge2 ) | ( given & b3_concaveEdge3 ) >> 2;
+				int inverse = ( given & b3_inverseConcaveEdge1 ) << 2 | ( given & b3_inverseConcaveEdge2 ) |
+							  ( given & b3_inverseConcaveEdge3 ) >> 2;
+				given = concave << 4 | inverse >> 4;
+			}
+			flags[index] = (uint8_t)given;
+		}
 
 		// Copy material indices if they exist. Otherwise the material indices are all zeroes.
 		if ( def->materialIndices != NULL )

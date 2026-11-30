@@ -1246,6 +1246,7 @@ static void b3SolverTask( void* taskContext )
 		// Single-threaded overflow work. These constraints don't fit in the graph coloring.
 		b3PrepareJoints_Overflow( context );
 		b3PrepareContacts_Overflow( context );
+		b3PrepareBodyCenters( context );
 
 		profile->prepareConstraints += b3GetMillisecondsAndReset( &ticks );
 
@@ -1285,6 +1286,8 @@ static void b3SolverTask( void* taskContext )
 			bool useBias = true;
 			for ( int j = 0; j < ITERATIONS; ++j )
 			{
+				b3SolveBodyCenters( context, useBias );
+
 				// Overflow constraints have lower priority. Typically these are dynamic-vs-dynamic.
 				b3SolveJoints_Overflow( context, useBias );
 				b3PushContacts_Overflow( context );
@@ -1314,6 +1317,7 @@ static void b3SolverTask( void* taskContext )
 			useBias = false;
 			for ( int j = 0; j < RELAX_ITERATIONS; ++j )
 			{
+				b3SolveBodyCenters( context, useBias );
 				b3SolveJoints_Overflow( context, useBias );
 				b3SolveContacts_Overflow( context );
 
@@ -1798,6 +1802,22 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 		b3SyncBlock* jointBlocks = b3StackAlloc( &world->stack, jointPrepareDim.count * sizeof( b3SyncBlock ), "joint blocks" );
 		b3SyncBlock* graphBlocks = b3StackAlloc( &world->stack, graphBlockCount * sizeof( b3SyncBlock ), "graph blocks" );
 
+		// See b3PrepareBodyCenters
+		int bodyCenterPointBound =
+			b3GetBodyCenterPointBound( wideContactCount, meshSlotCount, overflowManifoldCount, world->simdWidth );
+		b3BodyCenter* bodyCenters = b3StackAlloc( &world->stack, awakeBodyCount * sizeof( b3BodyCenter ), "body centers" );
+		b3BodyContactSum* bodyContactSums =
+			b3StackAlloc( &world->stack, awakeBodyCount * sizeof( b3BodyContactSum ), "body contact sums" );
+		int* bodyCenterIndices = b3StackAlloc( &world->stack, awakeBodyCount * sizeof( int ), "body center indices" );
+		int* bodyCenterFilled = b3StackAlloc( &world->stack, awakeBodyCount * sizeof( int ), "body center fill" );
+		b3StaticPoint* staticPoints =
+			b3StackAlloc( &world->stack, bodyCenterPointBound * sizeof( b3StaticPoint ), "static points" );
+		int* bodyCenterOrder = b3StackAlloc( &world->stack, bodyCenterPointBound * sizeof( int ), "body center order" );
+		float** bodyCenterImpulses =
+			b3StackAlloc( &world->stack, bodyCenterPointBound * sizeof( float* ), "body center impulses" );
+		float* bodyCenterWeights =
+			b3StackAlloc( &world->stack, bodyCenterPointBound * sizeof( float ), "body center weights" );
+
 		// Split an awake island. This modifies:
 		// - stack allocator
 		// - world island array and solver set
@@ -1887,6 +1907,17 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 		stepContext->wideMeshManifoldStarts = meshManifoldStarts;
 		stepContext->meshPrepareSpans = meshPrepareSpans;
 		stepContext->jointPrepareSpans = jointPrepareSpans;
+		stepContext->bodyCenters = bodyCenters;
+		stepContext->bodyContactSums = bodyContactSums;
+		stepContext->bodyCenterIndices = bodyCenterIndices;
+		stepContext->bodyCenterFilled = bodyCenterFilled;
+		stepContext->staticPoints = staticPoints;
+		stepContext->bodyCenterOrder = bodyCenterOrder;
+		stepContext->bodyCenterImpulses = bodyCenterImpulses;
+		stepContext->bodyCenterWeights = bodyCenterWeights;
+		stepContext->bodyCenterCapacity = awakeBodyCount;
+		stepContext->bodyCenterCount = 0;
+		stepContext->staticPointCount = 0;
 		b3AtomicStoreU32( &stepContext->atomicSyncBits, 0 );
 		b3AtomicStoreInt( &stepContext->mainClaimed, 0 );
 
@@ -1983,6 +2014,14 @@ void b3Solve( b3World* world, b3StepContext* stepContext )
 		b3ParallelFor( world, &b3FinalizeBodiesTask, awakeBodyCount, 8, stepContext, "ccd" );
 
 		// Free in reverse order
+		b3StackFree( &world->stack, bodyCenterWeights );
+		b3StackFree( &world->stack, bodyCenterImpulses );
+		b3StackFree( &world->stack, bodyCenterOrder );
+		b3StackFree( &world->stack, staticPoints );
+		b3StackFree( &world->stack, bodyCenterFilled );
+		b3StackFree( &world->stack, bodyCenterIndices );
+		b3StackFree( &world->stack, bodyContactSums );
+		b3StackFree( &world->stack, bodyCenters );
 		b3StackFree( &world->stack, graphBlocks );
 		b3StackFree( &world->stack, jointBlocks );
 		b3StackFree( &world->stack, meshBlocks );
