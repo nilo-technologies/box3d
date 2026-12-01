@@ -53,6 +53,12 @@ typedef struct b3ContactConstraint
 	float friction;
 	float restitution;
 	float rollingResistance;
+	// Crush zone, see b3ShapeCrush: the most normal impulse the contact takes in a sub-step (zero
+	// for a rigid contact), the overlap past which a point is rigid again, and the speed the
+	// shapes are pushed apart with once the approach has stopped.
+	float crushImpulse;
+	float crushDepth;
+	float crushRebound;
 	int manifoldCount;
 } b3ContactConstraint;
 
