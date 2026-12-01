@@ -1360,6 +1360,7 @@ static int AllOps( void )
 	b3Shape_SetMesh( meshShapeId, swapMeshData, (b3Vec3){ 1.0f, 1.0f, 1.0f } );
 	b3Shape_SetMeshMaterial( meshShapeId, surfMat, 0 );
 	b3Shape_SetMeshRestOffset( meshShapeId, 0.0f );
+	b3Shape_SetCrush( boxShapeId, (b3ShapeCrush){ 500.0f, 0.1f, 0.5f } );
 
 	// Body mutators: SetTransform, SetLinearVelocity/AngularVelocity (Vec3), SetName,
 	// damping, gravity scale, sleep threshold, SetAwake, EnableSleep, SetBullet, SetMotionLocks,
@@ -2435,6 +2436,7 @@ static uint64_t RunGeometryMutatorScene( b3Recording* rec, bool mutate, const b3
 		grippy.friction = swapFriction;
 		b3Shape_SetMeshMaterial( meshShapeId, grippy, 1 );
 		b3Shape_SetMeshRestOffset( meshShapeId, 0.0f );
+		b3Shape_SetCrush( boxShapeId, (b3ShapeCrush){ 500.0f, 0.1f, 0.5f } );
 	}
 
 	for ( int i = 0; i < 30; ++i )
@@ -2518,6 +2520,8 @@ static int GeometryMutatorReplay( void )
 	b3SurfaceMaterial replayMaterial = b3Shape_GetMeshSurfaceMaterial( replayMeshShape, 1 );
 	ENSURE( replayMaterial.friction == swapFriction );
 	ENSURE( b3Shape_GetMeshRestOffset( replayMeshShape ) == 0.0f );
+	b3ShapeCrush replayCrush = b3Shape_GetCrush( replayBoxShape );
+	ENSURE( replayCrush.force == 500.0f && replayCrush.depth == 0.1f && replayCrush.reboundSpeed == 0.5f );
 
 	b3DestroyPlayer( player );
 	b3DestroyRecording( rec );

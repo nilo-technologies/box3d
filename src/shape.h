@@ -41,6 +41,9 @@ typedef struct b3Shape
 	// Mesh shapes only, see b3ShapeDef::meshRestOffset
 	float meshRestOffset;
 
+	// See b3ShapeDef::crush. A force of zero is a rigid shape.
+	b3ShapeCrush crush;
+
 	b3AABB aabb;
 	b3Vec3 localCentroid;
 
