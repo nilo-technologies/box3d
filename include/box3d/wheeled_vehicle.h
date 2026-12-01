@@ -414,6 +414,30 @@ typedef struct b3WheeledVehicleDifferential
 	/// Max wheel speed ratio before torque moves to the slower wheel. 1 or less is an open
 	/// differential.
 	float limitedSlipRatio;
+
+	/// Clutch type limited slip: friction between the two wheels' shafts, as the clutch packs of a
+	/// plate differential or the gears of a helical one give. It holds the two wheels at one speed
+	/// until that takes more than the locking torque, and past that passes the locking torque from
+	/// the faster wheel to the slower one. The locking torque is the most the torques on the two
+	/// wheels can differ by:
+	///   preloadTorque + accelerationLock * drive torque into the differential    (engine driving)
+	///   preloadTorque + decelerationLock * engine braking into the differential  (engine braking)
+	/// Unlike limitedSlipRatio it never moves more than that, so the wheel with grip gets more of
+	/// the drive without getting all of it, and it works with the throttle rather than the wheel
+	/// speeds: nearly open on a light throttle, tighter the harder the engine pulls. All three at
+	/// zero is the default and leaves the differential as limitedSlipRatio has it. Needs both
+	/// wheels.
+
+	/// Locking torque there is with no torque going through the differential (N*m)
+	float preloadTorque;
+
+	/// Locking torque per unit of drive torque into the differential, 0 to 1. 0.3 lets the slower
+	/// wheel have up to 65% of the drive against 35% (a torque bias ratio of 1.86), 0.5 up to 75%
+	/// against 25% (3). 1 locks the two wheels together under power.
+	float accelerationLock;
+
+	/// Locking torque per unit of engine braking into the differential, 0 to 1
+	float decelerationLock;
 } b3WheeledVehicleDifferential;
 
 /// Drivetrain layout
@@ -530,6 +554,20 @@ typedef struct b3WheeledVehicleAssists
 
 	/// Limits tilt from the world up axis (radians). 0 disables.
 	float maxTiltAngle;
+
+	/// Yaw damping: resists sudden changes of the yaw rate while a wheel is on the ground, and
+	/// leaves a steady turn alone (1/s). It damps the difference between the yaw rate and the
+	/// yaw rate the car has had lately, which follows it over yawDampingTime. A change slower
+	/// than that passes; a quick one is slowed, as if the car had more yaw inertia: under a
+	/// torque that lasts, the yaw rate builds 1 + yawDamping * yawDampingTime times slower.
+	/// The car turns in a little later and swings less when the steering is thrown from lock to
+	/// lock. The handbrake takes it away, so a handbrake turn rotates as it would without. A
+	/// steering aid of the kind racing games layer under a pad. 0 is off.
+	float yawDamping;
+
+	/// How long the yaw rate takes to count as the car's own, so that yaw damping stops
+	/// resisting it (s)
+	float yawDampingTime;
 
 	/// Holds the car still at low speed with no throttle
 	bool stickyTire;

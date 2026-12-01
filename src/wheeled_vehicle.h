@@ -114,6 +114,9 @@ typedef struct b3WheeledVehicle
 
 	// How far the brake and steer grip is in, 0 to 1
 	float brakeSteerBlend;
+
+	// The yaw rate the car has had lately, which yaw damping measures changes against (rad/s)
+	float yawReference;
 } b3WheeledVehicle;
 
 b3DeclareArray( b3WheeledVehicle );

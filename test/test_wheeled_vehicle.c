@@ -1373,10 +1373,12 @@ static float SlideSpeedStop( float kmh, float slideSpeedGrip )
 		elapsed += VEHICLE_DT;
 	}
 
+	// A car still moving after 20 s has not stopped: its distance is not a stopping distance
+	bool stopped = b3WheeledVehicle_GetState( wheeledVehicleId ).speed <= 0.05f;
 	bool finite = WheeledVehicleIsFinite( wheeledVehicleId );
 	b3Vec3 end = b3ToVec3( b3Body_GetPosition( chassisId ) );
 	b3DestroyWorld( worldId );
-	return finite ? b3Distance( start, end ) : -1.0f;
+	return stopped && finite ? b3Distance( start, end ) : -1.0f;
 }
 
 // Grip that rises as the contact patch slides slower: off by default, and when on it helps a stop
@@ -1402,6 +1404,338 @@ static int SlideSpeedGripTest( void )
 	// Never more than the whole gain: 30% more grip cannot shorten a stop by more than 1 / 1.3
 	ENSURE( slow[1] > 0.98f * slow[0] / 1.3f );
 	ENSURE( fast[1] > 0.98f * fast[0] / 1.3f );
+	return 0;
+}
+
+typedef struct DifferentialLockResult
+{
+	// Speed after the run (m/s)
+	float speed;
+
+	// Largest difference between the two driven wheels' torques, and the largest it may be (N*m)
+	float maxDifference;
+	float maxAllowed;
+
+	// Mean torque on the wheel with grip over the mean on the wheel without, while the latter spins
+	float bias;
+
+	// Largest speed of the wheel without grip over the wheel with grip, past the first quarter second
+	float spin;
+} DifferentialLockResult;
+
+// Full throttle from rest for two seconds with the right wheels on friction 0.6 and the left
+// wheels on friction 0.05, on a differential that is open but for this locking torque
+static DifferentialLockResult SplitGripLaunch( float preloadTorque, float accelerationLock )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+
+	// The left wheels are on the +x side
+	b3Vec3 vertices[6] = {
+		{ -200.0f, 0.0f, -200.0f }, { 0.0f, 0.0f, -200.0f }, { 200.0f, 0.0f, -200.0f },
+		{ -200.0f, 0.0f, 200.0f },	{ 0.0f, 0.0f, 200.0f },	 { 200.0f, 0.0f, 200.0f },
+	};
+	int32_t indices[12] = { 0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2 };
+	uint8_t materialIndices[4] = { 0, 0, 1, 1 };
+
+	b3MeshDef meshDef = { 0 };
+	meshDef.vertices = vertices;
+	meshDef.indices = indices;
+	meshDef.materialIndices = materialIndices;
+	meshDef.vertexCount = 6;
+	meshDef.triangleCount = 4;
+	b3MeshData* mesh = b3CreateMesh( &meshDef, NULL, 0 );
+
+	b3SurfaceMaterial materials[2] = { b3DefaultSurfaceMaterial(), b3DefaultSurfaceMaterial() };
+	materials[0].friction = 0.6f;
+	materials[1].friction = 0.05f;
+
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	b3BodyId groundId = b3CreateBody( worldId, &bodyDef );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.materials = materials;
+	shapeDef.materialCount = 2;
+	b3CreateMeshShape( groundId, &shapeDef, mesh, (b3Vec3){ 1.0f, 1.0f, 1.0f } );
+
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	def.assists.tractionControl = false;
+	def.assists.launchControl = false;
+	b3WheeledVehicleDifferential* diff = def.drivetrain.differentials;
+	diff->limitedSlipRatio = 1.0f;
+	diff->preloadTorque = preloadTorque;
+	diff->accelerationLock = accelerationLock;
+	int slick = diff->leftWheel;
+	int grippy = diff->rightWheel;
+
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	Step( worldId, 120 );
+	b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .forward = 1.0f } );
+
+	DifferentialLockResult result = { 0 };
+	float sumGrippy = 0.0f;
+	float sumSlick = 0.0f;
+	for ( int i = 0; i < 120; ++i )
+	{
+		Step( worldId, 1 );
+		b3WheeledVehicleWheelState a = b3WheeledVehicle_GetWheelState( wheeledVehicleId, grippy );
+		b3WheeledVehicleWheelState b = b3WheeledVehicle_GetWheelState( wheeledVehicleId, slick );
+		float allowed = preloadTorque + accelerationLock * fabsf( a.driveTorque + b.driveTorque );
+		float difference = fabsf( a.driveTorque - b.driveTorque );
+		if ( difference - allowed > result.maxDifference - result.maxAllowed || i == 0 )
+		{
+			result.maxDifference = difference;
+			result.maxAllowed = allowed;
+		}
+
+		// The two wheels take a few steps to meet from rest, where last step's ground reaction says
+		// nothing yet
+		if ( i >= 15 && a.angularVelocity > 1.0f )
+		{
+			result.spin = b3MaxFloat( result.spin, b.angularVelocity / a.angularVelocity );
+		}
+
+		if ( b.angularVelocity > 1.05f * a.angularVelocity )
+		{
+			sumGrippy += a.driveTorque;
+			sumSlick += b.driveTorque;
+		}
+	}
+
+	result.speed = b3WheeledVehicle_GetState( wheeledVehicleId ).speed;
+	result.bias = sumSlick > 0.0f ? sumGrippy / sumSlick : 0.0f;
+	if ( WheeledVehicleIsFinite( wheeledVehicleId ) == false )
+	{
+		result.speed = -1.0f;
+	}
+
+	b3DestroyWorld( worldId );
+	b3DestroyMesh( mesh );
+	return result;
+}
+
+// Torque on the slower rear wheel less the torque on the faster one, in a steady slow turn with
+// both tires gripping, on a differential with this preload and nothing else
+static float TurnLockTorque( float preloadTorque )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	b3WheeledVehicleDifferential* diff = def.drivetrain.differentials;
+	diff->limitedSlipRatio = 1.0f;
+	diff->preloadTorque = preloadTorque;
+	int left = diff->leftWheel;
+	int right = diff->rightWheel;
+
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	Step( worldId, 60 );
+	b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .forward = 0.15f, .steer = 0.5f } );
+	Step( worldId, 180 );
+
+	float sum = 0.0f;
+	for ( int i = 0; i < 60; ++i )
+	{
+		Step( worldId, 1 );
+		b3WheeledVehicleWheelState a = b3WheeledVehicle_GetWheelState( wheeledVehicleId, left );
+		b3WheeledVehicleWheelState b = b3WheeledVehicle_GetWheelState( wheeledVehicleId, right );
+		sum += a.angularVelocity < b.angularVelocity ? a.driveTorque - b.driveTorque : b.driveTorque - a.driveTorque;
+	}
+
+	bool finite = WheeledVehicleIsFinite( wheeledVehicleId );
+	b3DestroyWorld( worldId );
+	return finite ? sum / 60.0f : -1.0f;
+}
+
+// Locking torque over the engine braking into the differential, lifting off in a turn from
+// 60 km/h with both tires gripping, on a differential with this deceleration lock and nothing else
+static float DecelerationLockShare( float decelerationLock )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	b3WheeledVehicleDifferential* diff = def.drivetrain.differentials;
+	diff->limitedSlipRatio = 1.0f;
+	diff->decelerationLock = decelerationLock;
+
+	// An acceleration lock must not act with the engine braking
+	diff->accelerationLock = 0.0f;
+	int left = diff->leftWheel;
+	int right = diff->rightWheel;
+
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	Step( worldId, 60 );
+
+	int maxGear = 0;
+	bool inOrder;
+	float share = -1.0f;
+	if ( AccelerateTo( worldId, wheeledVehicleId, 60.0f * KMH, 30.0f, &maxGear, &inOrder ) > 0.0f )
+	{
+		b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .steer = 0.3f } );
+		Step( worldId, 30 );
+
+		float lock = 0.0f;
+		float braking = 0.0f;
+		for ( int i = 0; i < 30; ++i )
+		{
+			Step( worldId, 1 );
+			b3WheeledVehicleWheelState a = b3WheeledVehicle_GetWheelState( wheeledVehicleId, left );
+			b3WheeledVehicleWheelState b = b3WheeledVehicle_GetWheelState( wheeledVehicleId, right );
+			lock += a.angularVelocity < b.angularVelocity ? a.driveTorque - b.driveTorque : b.driveTorque - a.driveTorque;
+			braking -= a.driveTorque + b.driveTorque;
+		}
+
+		// Engine braking there must be, or the test says nothing
+		if ( braking > 30.0f && WheeledVehicleIsFinite( wheeledVehicleId ) )
+		{
+			share = lock / braking;
+		}
+	}
+
+	b3DestroyWorld( worldId );
+	return share;
+}
+
+// Clutch type limited slip: off by default; with one driven wheel on ice an open differential
+// spins the drive away, a locking torque passes that much and no more to the wheel with grip, and
+// a full lock holds the two wheels together. In a turn the locking torque goes to the slower wheel.
+static int DifferentialLockTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	for ( int i = 0; i < B3_MAX_VEHICLE_DIFFERENTIALS; ++i )
+	{
+		const b3WheeledVehicleDifferential* diff = def.drivetrain.differentials + i;
+		ENSURE( diff->preloadTorque == 0.0f && diff->accelerationLock == 0.0f && diff->decelerationLock == 0.0f );
+	}
+
+	DifferentialLockResult open = SplitGripLaunch( 0.0f, 0.0f );
+	DifferentialLockResult preload = SplitGripLaunch( 150.0f, 0.0f );
+	DifferentialLockResult bias = SplitGripLaunch( 0.0f, 0.3f );
+	DifferentialLockResult locked = SplitGripLaunch( 0.0f, 1.0f );
+	printf( "    2 s of full throttle with one driven wheel on ice: open %.1f m/s, 150 N*m of preload %.1f m/s, acceleration lock 0.3 "
+			"%.1f m/s, acceleration lock 1 %.1f m/s\n",
+			open.speed, preload.speed, bias.speed, locked.speed );
+	printf( "    torque on the wheel with grip over the wheel on ice: open %.2f, acceleration lock 0.3 %.2f; wheel on ice over wheel "
+			"with grip, speed: open %.1f, acceleration lock 1 %.2f\n",
+			open.bias, bias.bias, open.spin, locked.spin );
+	ENSURE( open.speed > 0.0f && preload.speed > 0.0f && bias.speed > 0.0f && locked.speed > 0.0f );
+
+	// An open differential gives both wheels the same torque
+	ENSURE_SMALL( open.maxDifference, 0.01f );
+	ENSURE( open.spin > 3.0f );
+
+	// More lock, more drive
+	ENSURE( preload.speed > open.speed + 0.5f );
+	ENSURE( bias.speed > open.speed + 0.5f );
+	ENSURE( locked.speed > bias.speed + 0.5f );
+
+	// Never more than the locking torque between the two wheels
+	ENSURE( preload.maxDifference <= preload.maxAllowed + 0.5f );
+	ENSURE( bias.maxDifference <= bias.maxAllowed * 1.001f + 0.5f );
+	ENSURE( locked.maxDifference <= locked.maxAllowed * 1.001f + 0.5f );
+
+	// With the wheel on ice spinning, 0.3 of the drive is all of it: 65% against 35%
+	ENSURE_SMALL( bias.bias - 0.65f / 0.35f, 0.05f );
+
+	// A full lock holds the two wheels together
+	ENSURE( locked.spin < 1.1f );
+
+	// Both tires gripping in a turn, the clutch is made to slip and passes its whole torque to the
+	// slower wheel
+	float turn = TurnLockTorque( 100.0f );
+	float openTurn = TurnLockTorque( 0.0f );
+	printf( "    slower wheel less faster wheel in a slow turn: %.1f N*m with 100 N*m of preload, %.1f N*m open\n", turn,
+			openTurn );
+	ENSURE_SMALL( turn - 100.0f, 2.0f );
+	ENSURE_SMALL( openTurn, 0.01f );
+
+	// Lifting off in a turn, the deceleration lock does the same with the engine braking
+	float coast = DecelerationLockShare( 0.4f );
+	float openCoast = DecelerationLockShare( 0.0f );
+	printf( "    locking torque over engine braking, lifting off in a turn: %.2f with a deceleration lock of 0.4, %.2f open\n", coast,
+			openCoast );
+	ENSURE_SMALL( coast - 0.4f, 0.02f );
+	ENSURE_SMALL( openCoast, 0.001f );
+	return 0;
+}
+
+typedef struct YawDampingResult
+{
+	// Yaw rate 0.25 s after full steer is applied at 15 m/s, and once the turn has settled (rad/s)
+	float early;
+	float settled;
+
+	// Largest yaw rate on the way
+	float peak;
+} YawDampingResult;
+
+// A step of half the steer input at 15 m/s, with this much yaw damping
+static YawDampingResult StepSteerYaw( float yawDamping )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	def.assists.yawDamping = yawDamping;
+	def.assists.counterSteer = 0.0f;
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
+	Step( worldId, 60 );
+
+	YawDampingResult result = { 0 };
+	int steerStart = 480;
+	for ( int i = 0; i < 900; ++i )
+	{
+		b3WheeledVehicleState state = b3WheeledVehicle_GetState( wheeledVehicleId );
+		float forward = b3ClampFloat( 0.5f * ( 15.0f - state.speed ), -1.0f, 1.0f );
+		b3WheeledVehicle_SetInput( wheeledVehicleId,
+								   (b3WheeledVehicleInput){ .forward = forward, .steer = i >= steerStart ? 0.5f : 0.0f } );
+		Step( worldId, 1 );
+
+		float yawRate = fabsf( b3Body_GetAngularVelocity( chassisId ).y );
+		if ( i == steerStart + 15 )
+		{
+			result.early = yawRate;
+		}
+
+		if ( i >= steerStart )
+		{
+			result.peak = b3MaxFloat( result.peak, yawRate );
+		}
+
+		if ( i >= 840 )
+		{
+			result.settled += yawRate / 60.0f;
+		}
+	}
+
+	if ( WheeledVehicleIsFinite( wheeledVehicleId ) == false )
+	{
+		result.settled = -1.0f;
+	}
+
+	b3DestroyWorld( worldId );
+	return result;
+}
+
+// Yaw damping: off by default; with it the car answers a step of steering later and overshoots
+// less, and the turn it settles into is the same
+static int YawDampingTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	ENSURE( def.assists.yawDamping == 0.0f && def.assists.yawDampingTime == 0.3f );
+
+	YawDampingResult plain = StepSteerYaw( 0.0f );
+	YawDampingResult damped = StepSteerYaw( 6.0f );
+	printf( "    step steer at 15 m/s, plain and with a yaw damping of 6: yaw rate after 0.25 s %.3f and %.3f rad/s, peak %.3f and "
+			"%.3f, settled %.3f and %.3f\n",
+			plain.early, damped.early, plain.peak, damped.peak, plain.settled, damped.settled );
+	ENSURE( plain.settled > 0.1f && damped.settled > 0.1f );
+
+	// Slower into the turn
+	ENSURE( damped.early < 0.9f * plain.early );
+
+	// No more overshoot than without it
+	ENSURE( damped.peak / damped.settled <= plain.peak / plain.settled + 0.01f );
+
+	// The same turn once settled
+	ENSURE_SMALL( damped.settled - plain.settled, 0.02f * plain.settled );
 	return 0;
 }
 
@@ -2810,6 +3144,8 @@ int WheeledVehicleTest( void )
 	RUN_SUBTEST( BrakeSteerGripTest );
 	RUN_SUBTEST( LoadSensitivityTest );
 	RUN_SUBTEST( SlideSpeedGripTest );
+	RUN_SUBTEST( DifferentialLockTest );
+	RUN_SUBTEST( YawDampingTest );
 	RUN_SUBTEST( SlopeHoldTest );
 	RUN_SUBTEST( DynamicGroundTest );
 	RUN_SUBTEST( RampJumpTest );
