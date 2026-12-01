@@ -8,6 +8,7 @@
 #include "contact.h"
 #include "joint.h"
 #include "physics_world.h"
+#include "shape.h"
 
 #include <string.h>
 
@@ -92,8 +93,19 @@ void b3AddContactToGraph( b3World* world, b3Contact* contact )
 	b3BodyType typeB = bodyB->type;
 	B3_ASSERT( typeA == b3_dynamicBody || typeB == b3_dynamicBody );
 
+	// A contact of a crush zone with a static body (see b3ShapeCrush) caps its normal force, which
+	// only the scalar solver of the overflow constraints does. There are few of them: the bodywork
+	// of the cars against the world.
+	const b3Shape* shapeA = b3Array_Get( world->shapes, contact->shapeIdA );
+	const b3Shape* shapeB = b3Array_Get( world->shapes, contact->shapeIdB );
+	bool crush = ( typeA == b3_staticBody || typeB == b3_staticBody ) && ( shapeA->crush.force > 0.0f || shapeB->crush.force > 0.0f );
+
 #if B3_FORCE_OVERFLOW == 0
-	if ( typeA == b3_dynamicBody && typeB == b3_dynamicBody )
+	if ( crush )
+	{
+		// stays in the overflow color
+	}
+	else if ( typeA == b3_dynamicBody && typeB == b3_dynamicBody )
 	{
 		// Dynamic constraint colors cannot encroach on colors reserved for static constraints
 		for ( int i = 0; i < B3_DYNAMIC_COLOR_COUNT; ++i )

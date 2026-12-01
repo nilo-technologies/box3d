@@ -411,6 +411,9 @@ void b3RecW_SHAPEDEF( b3RecBuffer* buf, b3ShapeDef v )
 	b3RecW_BOOL( buf, v.updateBodyMass );
 	b3RecW_BOOL( buf, v.enableSpeculativeContact );
 	b3RecW_F32( buf, v.meshRestOffset );
+	b3RecW_F32( buf, v.crush.force );
+	b3RecW_F32( buf, v.crush.depth );
+	b3RecW_F32( buf, v.crush.reboundSpeed );
 	// internalValue omitted
 }
 

@@ -463,6 +463,34 @@ typedef struct b3SurfaceMaterial
 /// @ingroup shape
 B3_API b3SurfaceMaterial b3DefaultSurfaceMaterial( void );
 
+/// A crush zone: a shape that gives way when it hits the world hard, as the bodywork of a car
+/// does against a wall. A contact of the shape with a static body pushes with at most `force`, so
+/// the shape is slowed over a distance and not stopped within one step: the two overlap while it
+/// lasts, by up to `depth`, where the contact is rigid again. A contact that needs less than the
+/// force, such as the shape resting on the ground, is solved as any other. Once the approach has
+/// stopped the shape is pushed back out and leaves at up to `reboundSpeed`.
+///
+/// Stopping from a speed v uses about v * v / ( 2 * force / mass ) of the depth: a 1400 kg car
+/// with a force of 370 kN (27 g) uses 0.36 m from 50 km/h. A faster hit uses all of the depth and
+/// loses the rest of its speed there, at once. The contact has no restitution. All zero, the
+/// default, is a rigid shape.
+///
+/// Contacts with dynamic and kinematic bodies stay rigid: two bodies that overlap deeply have no
+/// dependable contact normal (two cars nose to nose slid under each other and rose 30 cm).
+/// @warning A shape pushed `depth` into static geometry thinner than that can end up on its far side.
+/// @ingroup shape
+typedef struct b3ShapeCrush
+{
+	/// The most a contact of this shape pushes with, usually in newtons. Zero disables the crush zone.
+	float force;
+
+	/// How far the shape can be pushed into what it hits before the contact is rigid, usually in meters.
+	float depth;
+
+	/// The most speed the shapes are pushed apart with after the hit, usually in meters per second.
+	float reboundSpeed;
+} b3ShapeCrush;
+
 /// Shape type
 /// @ingroup shape
 typedef enum b3ShapeType
@@ -568,6 +596,9 @@ typedef struct b3ShapeDef
 	/// which reduces ghost collisions and assists continuous collision. Zero lets shapes rest
 	/// flush on the mesh. Must be in [0, B3_SPECULATIVE_DISTANCE).
 	float meshRestOffset;
+
+	/// Crush zone, off by default. See b3ShapeCrush. For shapes on dynamic bodies; ignored for sensors.
+	b3ShapeCrush crush;
 
 	/// Used internally to detect a valid definition. DO NOT SET.
 	int internalValue;

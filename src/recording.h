@@ -52,7 +52,8 @@ typedef struct b3World b3World;
 // cylindrical joint, shape enable/disable and distance joint stiffness ops.
 // Major version 8 added meshRestOffset to the shape def record and b3Shape, plus the shape mesh
 // rest offset op.
-#define B3_REC_VERSION_MAJOR 8
+// Major version 9 added the crush zone to the shape def record and b3Shape, plus the shape crush op.
+#define B3_REC_VERSION_MAJOR 9
 
 // Minor tracks op-stream additions that keep the 48 byte header shape.
 // Minor version 7 made the contact body sim locators persistent

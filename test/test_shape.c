@@ -1198,6 +1198,142 @@ static int MeshRestOffsetTest( void )
 	return 0;
 }
 
+typedef struct CrushResult
+{
+	// How far the cube went into the target, the most speed it lost in one step, its speed at the
+	// end and the steps it took to lose 95% of its speed
+	float deepest;
+	float hardest;
+	float after;
+	int stopSteps;
+} CrushResult;
+
+// A 1000 kg cube thrown at 10 m/s at a block whose face is the plane x = 0: a static wall, or a
+// dynamic block 64 times as heavy.
+static CrushResult ThrowCube( b3ShapeCrush crush, bool staticTarget )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = b3Vec3_zero;
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+
+	b3BodyDef targetDef = b3DefaultBodyDef();
+	targetDef.type = staticTarget ? b3_staticBody : b3_dynamicBody;
+	targetDef.position = (b3Pos){ 2.0f, 0.0f, 0.0f };
+	b3BodyId targetId = b3CreateBody( worldId, &targetDef );
+	b3BoxHull block = b3MakeBoxHull( 2.0f, 2.0f, 2.0f );
+	b3ShapeDef targetShapeDef = b3DefaultShapeDef();
+	b3CreateHullShape( targetId, &targetShapeDef, &block.base );
+
+	const float speed = 10.0f;
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ -1.0f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = (b3Vec3){ speed, 0.0f, 0.0f };
+	b3BodyId bodyId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull cube = b3MakeCubeHull( 0.5f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.crush = crush;
+	b3CreateHullShape( bodyId, &shapeDef, &cube.base );
+
+	CrushResult result = { 0.0f, 0.0f, speed, 0 };
+	bool touched = false;
+	float last = speed;
+	for ( int i = 0; i < 120; ++i )
+	{
+		b3World_Step( worldId, 1.0f / 60.0f, 4 );
+		float v = b3Body_GetLinearVelocity( bodyId ).x;
+		float x = (float)b3Body_GetPosition( bodyId ).x;
+		if ( staticTarget )
+		{
+			result.deepest = b3MaxFloat( result.deepest, x + 0.5f );
+		}
+
+		touched = touched || v < speed - 1.0e-3f;
+		if ( touched && v > 0.05f * speed )
+		{
+			result.stopSteps += 1;
+		}
+
+		result.hardest = b3MaxFloat( result.hardest, last - v );
+		result.after = v;
+		last = v;
+	}
+
+	b3DestroyWorld( worldId );
+	return result;
+}
+
+// b3ShapeDef::crush: a shape with a crush zone is slowed by the zone's force over several steps
+// where a rigid one stops within a step, overlaps a static body by no more than the zone's depth
+// and leaves at its rebound speed or less. Against a dynamic body, and at rest, nothing changes.
+static int ShapeCrushTest( void )
+{
+	b3ShapeDef def = b3DefaultShapeDef();
+	ENSURE( def.crush.force == 0.0f && def.crush.depth == 0.0f && def.crush.reboundSpeed == 0.0f );
+
+	const float timeStep = 1.0f / 60.0f;
+	const b3ShapeCrush none = { 0.0f, 0.0f, 0.0f };
+	// 200 m/s^2 on the 1000 kg cube: 10 m/s takes 0.05 s (3 steps) and 0.25 m
+	const b3ShapeCrush zone = { 1000.0f * 200.0f, 0.3f, 1.0f };
+
+	CrushResult rigid = ThrowCube( none, true );
+	CrushResult soft = ThrowCube( zone, true );
+	printf( "crush: rigid %d steps %.3f m, zone %d steps %.3f m, %.2f m/s a step, back at %.2f m/s\n", rigid.stopSteps,
+			rigid.deepest, soft.stopSteps, soft.deepest, soft.hardest, soft.after );
+	ENSURE( rigid.stopSteps <= 1 && rigid.deepest < 0.03f );
+	ENSURE( 2 <= soft.stopSteps && soft.stopSteps <= 4 );
+	ENSURE( soft.hardest < 1.3f * 200.0f * timeStep );
+	ENSURE( 0.15f < soft.deepest && soft.deepest < zone.depth + 0.01f );
+	ENSURE( -1.05f < soft.after && soft.after < -0.5f );
+
+	// A zone too shallow for the hit is used up, and no more
+	b3ShapeCrush shallowZone = zone;
+	shallowZone.depth = 0.1f;
+	CrushResult shallow = ThrowCube( shallowZone, true );
+	ENSURE( 0.08f < shallow.deepest && shallow.deepest < 0.115f );
+
+	// Against a dynamic body the contact is rigid: one step takes the whole exchange
+	CrushResult pair = ThrowCube( zone, false );
+	CrushResult rigidPair = ThrowCube( none, false );
+	ENSURE_SMALL( pair.hardest - rigidPair.hardest, 0.05f );
+	ENSURE( pair.hardest > 5.0f );
+
+	// At rest on the ground the zone carries the cube without giving way, and the setter applies to
+	// a shape with a live contact
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = (b3Vec3){ 0.0f, -10.0f, 0.0f };
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3BodyDef groundDef = b3DefaultBodyDef();
+	groundDef.position = (b3Pos){ 0.0f, -0.5f, 0.0f };
+	b3BodyId groundId = b3CreateBody( worldId, &groundDef );
+	b3BoxHull slab = b3MakeBoxHull( 10.0f, 0.5f, 10.0f );
+	b3CreateHullShape( groundId, &def, &slab.base );
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.0f, 0.51f, 0.0f };
+	b3BodyId bodyId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull cube = b3MakeCubeHull( 0.5f );
+	b3ShapeId shapeId = b3CreateHullShape( bodyId, &def, &cube.base );
+	for ( int i = 0; i < 60; ++i )
+	{
+		b3World_Step( worldId, timeStep, 4 );
+	}
+
+	float rigidHeight = (float)b3Body_GetPosition( bodyId ).y;
+	b3Shape_SetCrush( shapeId, zone );
+	b3ShapeCrush reported = b3Shape_GetCrush( shapeId );
+	ENSURE( reported.force == zone.force && reported.depth == zone.depth && reported.reboundSpeed == zone.reboundSpeed );
+	for ( int i = 0; i < 120; ++i )
+	{
+		b3World_Step( worldId, timeStep, 4 );
+	}
+
+	ENSURE_SMALL( (float)b3Body_GetPosition( bodyId ).y - rigidHeight, B3_LINEAR_SLOP );
+	ENSURE_SMALL( b3Body_GetLinearVelocity( bodyId ).y, 0.02f );
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
 int ShapeTest( void )
 {
 	box = b3MakeBoxHull( 1.0f, 1.0f, 1.0f );
@@ -1208,6 +1344,7 @@ int ShapeTest( void )
 	RUN_SUBTEST( ShapeFlagsTest );
 	RUN_SUBTEST( ShapeEnableTest );
 	RUN_SUBTEST( MeshRestOffsetTest );
+	RUN_SUBTEST( ShapeCrushTest );
 	// RUN_SUBTEST( PointInShapeTest );
 	RUN_SUBTEST( RayCastShapeTest );
 
