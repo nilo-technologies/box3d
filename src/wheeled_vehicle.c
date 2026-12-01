@@ -109,6 +109,8 @@ b3WheeledVehicleWheelDef b3DefaultWheeledVehicleWheelDef( void )
 	def.tire.longitudinalRelaxationLength = 0.3f;
 	def.tire.loadSensitivity = 0.0f;
 	def.tire.referenceLoad = 0.0f;
+	def.tire.slideSpeedGrip = 0.0f;
+	def.tire.slideSpeedReference = 3.0f;
 	def.tire.curveRounding = 0.0f;
 	return def;
 }
@@ -182,7 +184,13 @@ b3WheeledVehicleDef b3DefaultWheeledVehicleDef( void )
 	};
 	for ( int i = 1; i < B3_MAX_VEHICLE_DIFFERENTIALS; ++i )
 	{
-		def.drivetrain.differentials[i] = (b3WheeledVehicleDifferential){ -1, -1, 0.0f, 0.5f, 1.0f };
+		def.drivetrain.differentials[i] = (b3WheeledVehicleDifferential){
+			.leftWheel = -1,
+			.rightWheel = -1,
+			.torqueRatio = 0.0f,
+			.leftRightSplit = 0.5f,
+			.limitedSlipRatio = 1.0f,
+		};
 	}
 	def.drivetrain.centerLimitedSlipRatio = 1.4f;
 
@@ -214,6 +222,8 @@ b3WheeledVehicleDef b3DefaultWheeledVehicleDef( void )
 	def.assists.airAngularDamping = 2.0f;
 	def.assists.selfRighting = 3.0f;
 	def.assists.maxTiltAngle = 0.0f;
+	def.assists.yawDamping = 0.0f;
+	def.assists.yawDampingTime = 0.3f;
 	def.assists.stickyTire = true;
 	def.assists.stickySpeed = 0.25f;
 	def.assists.stickyTime = 0.0f;
@@ -294,6 +304,8 @@ static b3WheeledVehicleWheelDef b3SanitizeWheel( b3WheeledVehicleWheelDef w )
 	t->longitudinalRelaxationLength = b3SanitizeFloat( t->longitudinalRelaxationLength, 0.0f, 10.0f, 0.0f );
 	t->loadSensitivity = b3SanitizeFloat( t->loadSensitivity, 0.0f, 1.0f, 0.0f );
 	t->referenceLoad = b3SanitizeFloat( t->referenceLoad, 0.0f, 1e7f, 0.0f );
+	t->slideSpeedGrip = b3SanitizeFloat( t->slideSpeedGrip, 0.0f, 2.0f, 0.0f );
+	t->slideSpeedReference = b3SanitizeFloat( t->slideSpeedReference, 0.01f, 1000.0f, 3.0f );
 	t->curveRounding = b3SanitizeFloat( t->curveRounding, 0.0f, 1.0f, 0.0f );
 	return w;
 }
@@ -368,6 +380,9 @@ static b3WheeledVehicleDrivetrain b3SanitizeDrivetrain( b3WheeledVehicleDrivetra
 		diff->torqueRatio = b3SanitizeFloat( diff->torqueRatio, 0.0f, 1.0f, 0.0f );
 		diff->leftRightSplit = b3SanitizeFloat( diff->leftRightSplit, 0.0f, 1.0f, 0.5f );
 		diff->limitedSlipRatio = b3SanitizeFloat( diff->limitedSlipRatio, 0.0f, FLT_MAX, 1.0f );
+		diff->preloadTorque = b3SanitizeFloat( diff->preloadTorque, 0.0f, FLT_MAX, 0.0f );
+		diff->accelerationLock = b3SanitizeFloat( diff->accelerationLock, 0.0f, 1.0f, 0.0f );
+		diff->decelerationLock = b3SanitizeFloat( diff->decelerationLock, 0.0f, 1.0f, 0.0f );
 	}
 
 	d.centerLimitedSlipRatio = b3SanitizeFloat( d.centerLimitedSlipRatio, 0.0f, FLT_MAX, 1.0f );
@@ -409,6 +424,8 @@ static b3WheeledVehicleAssists b3SanitizeAssists( b3WheeledVehicleAssists a )
 	a.airAngularDamping = b3SanitizeFloat( a.airAngularDamping, 0.0f, FLT_MAX, 0.0f );
 	a.selfRighting = b3SanitizeFloat( a.selfRighting, 0.0f, FLT_MAX, 0.0f );
 	a.maxTiltAngle = b3SanitizeFloat( a.maxTiltAngle, 0.0f, B3_PI, 0.0f );
+	a.yawDamping = b3SanitizeFloat( a.yawDamping, 0.0f, FLT_MAX, 0.0f );
+	a.yawDampingTime = b3SanitizeFloat( a.yawDampingTime, 0.01f, 10.0f, 0.3f );
 	a.stickySpeed = b3SanitizeFloat( a.stickySpeed, 0.0f, FLT_MAX, 0.0f );
 	a.stickyTime = b3SanitizeFloat( a.stickyTime, 0.0f, FLT_MAX, 0.0f );
 	a.absBrakeBias = b3SanitizeFloat( a.absBrakeBias, 0.0f, 1.0f, 0.0f );
@@ -883,6 +900,7 @@ void b3WheeledVehicle_Reset( b3WheeledVehicleId wheeledVehicleId, b3Pos position
 	v->tractionControlActive = false;
 	v->absActive = false;
 	v->brakeSteerBlend = 0.0f;
+	v->yawReference = 0.0f;
 }
 
 void b3WheeledVehicle_SetChassis( b3WheeledVehicleId wheeledVehicleId, b3WheeledVehicleChassis chassis )
@@ -1238,6 +1256,24 @@ static float b3WheelCastCallback( b3ShapeId shapeId, b3Pos point, b3Vec3 normal,
 	return fraction;
 }
 
+// Grip against the speed the contact patch slides over the ground at, as a Stribeck curve has it:
+// rubber grips hardest when it barely slides and less the faster it does. The friction coefficients
+// scale by 1 + gain / (1 + (speed / reference)^2), so they are what is left at high sliding speed and
+// the gain is what comes on top with none. The speeds are along and across the wheel, so the
+// squared sliding speed needs no square root. No transcendental functions, for determinism.
+static float b3TireSlideSpeedScale( const b3WheeledVehicleTire* tire, float slideLong, float slideLat )
+{
+	float gain = tire->slideSpeedGrip;
+	if ( gain <= 0.0f )
+	{
+		return 1.0f;
+	}
+
+	float reference = tire->slideSpeedReference;
+	float r2 = reference * reference;
+	return 1.0f + gain * r2 / ( r2 + slideLong * slideLong + slideLat * slideLat );
+}
+
 // Load sensitivity, linear in the load as in the Magic Formula: the friction coefficients scale by
 // 1 - sensitivity * (load / reference - 1), so a tire grips less per newton as its load rises. The
 // force, scale * load, then peaks at a load ratio of (1 + k) / 2k; the ratio is capped there so more
@@ -1513,6 +1549,60 @@ static void b3ComputeTorqueShares( const b3WheeledVehicle* v, float shares[B3_MA
 		{
 			shares[diff->rightWheel] += share;
 		}
+	}
+}
+
+// Wheel speed after this step with the given drive torque, taking last step's ground reaction and
+// this step's brake as they are
+static float b3PredictWheelSpeed( const b3WheeledVehicleWheel* wheel, float driveTorque, float h )
+{
+	float invI = 1.0f / wheel->def.inertia;
+	float groundTorque = wheel->hasContact ? -wheel->longitudinalForce * wheel->def.radius : 0.0f;
+	float speed = wheel->omega + h * invI * ( driveTorque + groundTorque );
+
+	// The brake slows the wheel and cannot reverse it
+	float brake = h * invI * wheel->brakeTorque;
+	return speed > 0.0f ? b3MaxFloat( speed - brake, 0.0f ) : b3MinFloat( speed + brake, 0.0f );
+}
+
+// Clutch type limited slip: friction between the two output shafts of each differential, solved as
+// a friction row. The torque that would leave the two wheels at one speed after this step passes
+// from the faster wheel to the slower one, up to half the locking torque, which leaves the torques
+// on the two wheels the locking torque apart.
+// Where both tires grip, the road sets the wheel speeds and this torque does not change them: last
+// step's ground reaction then carries last step's torque, and the row adds to it step by step
+// until it reaches its limit, as a clutch that is made to slip does. Where a wheel spins, the row
+// takes its excess to the other wheel within the step.
+static void b3LockDifferentials( const b3WheeledVehicle* v, float torques[B3_MAX_VEHICLE_WHEELS], bool power, float h )
+{
+	const b3WheeledVehicleDrivetrain* d = &v->drivetrain;
+	for ( int i = 0; i < d->differentialCount; ++i )
+	{
+		const b3WheeledVehicleDifferential* diff = d->differentials + i;
+		int left = diff->leftWheel;
+		int right = diff->rightWheel;
+		if ( left < 0 || right < 0 || left == right || left >= v->wheelCount || right >= v->wheelCount )
+		{
+			continue;
+		}
+
+		float input = b3AbsFloat( torques[left] + torques[right] );
+		float lock = diff->preloadTorque + ( power ? diff->accelerationLock : diff->decelerationLock ) * input;
+		if ( lock <= 0.0f )
+		{
+			continue;
+		}
+
+		const b3WheeledVehicleWheel* wheelL = v->wheels + left;
+		const b3WheeledVehicleWheel* wheelR = v->wheels + right;
+		float speedL = b3PredictWheelSpeed( wheelL, torques[left], h );
+		float speedR = b3PredictWheelSpeed( wheelR, torques[right], h );
+		float invI = 1.0f / wheelL->def.inertia + 1.0f / wheelR->def.inertia;
+
+		// From the left wheel to the right one
+		float cross = b3ClampFloat( ( speedL - speedR ) / ( h * invI ), -0.5f * lock, 0.5f * lock );
+		torques[left] -= cross;
+		torques[right] += cross;
 	}
 }
 
@@ -2165,6 +2255,9 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		// reference is the static load on level ground, so the coefficients hold for a car at rest.
 		float ground = frame->groundScale * b3TireLoadScale( tire, load, wheel->sprungMass * gravity );
 		ground *= gripBoost;
+		// The patch slides at the rim speed less the forward speed along the wheel, and at the
+		// contact's own sideways speed across it
+		ground *= b3TireSlideSpeedScale( tire, slipSpeed, vLat );
 		float muY = ground * b3TireCurve( b3AbsFloat( wheel->slipAngle ), tire->lateralPeakAngle, tire->lateralPeakFriction,
 										  tire->lateralSlideAngle, tire->lateralSlideFriction, tire->curveRounding );
 
@@ -2568,10 +2661,19 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 			clutchTorque = 0.0f;
 		}
 
+		float torques[B3_MAX_VEHICLE_WHEELS] = { 0 };
+		for ( int i = 0; i < wheelCount; ++i )
+		{
+			torques[i] = shares[i] * ratio * clutchTorque;
+		}
+
+		// Clutch type limited slip, after the engine solve: it only moves torque across an axle
+		b3LockDifferentials( v, torques, clutchTorque > 0.0f, h );
+
 		for ( int i = 0; i < wheelCount; ++i )
 		{
 			b3WheeledVehicleWheel* wheel = v->wheels + i;
-			float torque = shares[i] * ratio * clutchTorque;
+			float torque = torques[i];
 
 			// Drive torque has the sign of the gear ratio, so this also caps reverse. Engine braking
 			// has the opposite sign and was capped by ABS above.
@@ -2739,6 +2841,28 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		w = b3MulAdd( w, dt * assists->airControl, accel );
 		w = b3MulSV( 1.0f / ( 1.0f + dt * assists->airAngularDamping ), w );
 		modified = true;
+	}
+
+	// Yaw damping: the yaw rate is pulled toward the one the car has had lately. The reference
+	// follows the yaw rate first, so a steady turn reads no difference and gets no torque. Both
+	// steps are implicit: neither overshoots at any step length or strength. The handbrake is
+	// pulled to turn the car, so it takes the damping away and the reference goes with the car.
+	{
+		float yawRate = b3Dot( w, up );
+		if ( assists->yawDamping > 0.0f && contactCount > 0 )
+		{
+			float free = b3ClampFloat( handbrake, 0.0f, 1.0f );
+			float follow = b3MaxFloat( dt / ( assists->yawDampingTime + dt ), free );
+			v->yawReference += ( yawRate - v->yawReference ) * follow;
+			float k = assists->yawDamping * dt * ( 1.0f - free );
+			w = b3MulAdd( w, -( k / ( 1.0f + k ) ) * ( yawRate - v->yawReference ), up );
+			modified = true;
+		}
+		else
+		{
+			// Off or in the air: nothing to resist when it comes back
+			v->yawReference = yawRate;
+		}
 	}
 
 	// Stuck: on the side or roof and nearly stopped
