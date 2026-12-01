@@ -13,12 +13,9 @@
 #include "math_internal.h"
 #include "physics_world.h"
 #include "platform.h"
+#include "shape.h"
 #include "simd.h"
 #include "solver_set.h"
-
-#if B3_ENABLE_VALIDATION
-#include "shape.h"
-#endif
 
 // todo clean this file up because it is only used for overflow now
 
@@ -140,8 +137,42 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 			contactConstraint->restitution = contact->restitution;
 			contactConstraint->rollingResistance = contact->rollingResistance;
 
+			// Crush zone, against a static body only: the weaker of the two shapes gives way, over
+			// the depth of both.
+			{
+				const b3ShapeCrush crushA = b3Array_Get( world->shapes, contact->shapeIdA )->crush;
+				const b3ShapeCrush crushB = b3Array_Get( world->shapes, contact->shapeIdB )->crush;
+				bool againstStatic = ( contact->flags & b3_contactStaticFlag ) != 0;
+				float force = 0.0f;
+				float depth = 0.0f;
+				float rebound = 0.0f;
+				if ( againstStatic && crushA.force > 0.0f )
+				{
+					force = crushA.force;
+					depth = crushA.depth;
+					rebound = crushA.reboundSpeed;
+				}
+
+				if ( againstStatic && crushB.force > 0.0f )
+				{
+					force = force > 0.0f ? b3MinFloat( force, crushB.force ) : crushB.force;
+					depth += crushB.depth;
+					rebound = b3MaxFloat( rebound, crushB.reboundSpeed );
+				}
+
+				contactConstraint->crushImpulse = force * context->h;
+				contactConstraint->crushDepth = depth;
+				contactConstraint->crushRebound = rebound;
+
+				// What a crush zone gives back is its rebound speed, not a share of the speed it was hit with
+				if ( force > 0.0f )
+				{
+					contactConstraint->restitution = 0.0f;
+				}
+			}
+
 			// Only sample contact point normal velocity if needed.
-			bool haveRestitution = contact->restitution > 0.0f;
+			bool haveRestitution = contactConstraint->restitution > 0.0f;
 			bool hitEvents = ( contact->flags & b3_simEnableHitEvent ) != 0;
 			bool sampleVelocity = haveRestitution || hitEvents;
 			anyRestitution = anyRestitution || haveRestitution;
@@ -416,11 +447,46 @@ void b3WarmStartContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 	}
 }
 
+// The most normal impulse a point of a contact with a crush zone may hold in this pass (see
+// b3ShapeCrush): the zone's impulse shared by the points that push, those that overlap or would by
+// the end of the sub-step. FLT_MAX for a rigid contact. A point about to go deeper than the zone
+// takes what stops it there instead (see the callers).
+static float b3CrushPointImpulse( const b3ContactConstraint* contactConstraint, b3Vec3 dp, b3Quat dqA, b3Quat dqB, b3Vec3 vA,
+								  b3Vec3 wA, b3Vec3 vB, b3Vec3 wB, float inv_h )
+{
+	if ( contactConstraint->crushImpulse == 0.0f )
+	{
+		return FLT_MAX;
+	}
+
+	int pushing = 0;
+	for ( int j = 0; j < contactConstraint->manifoldCount; ++j )
+	{
+		const b3ManifoldConstraint* constraint = contactConstraint->constraints + j;
+		b3Vec3 normal = constraint->normal;
+		for ( int pointIndex = 0; pointIndex < constraint->pointCount; ++pointIndex )
+		{
+			const b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+			b3Vec3 ds = b3Add( dp, b3Sub( b3RotateVector( dqB, cp->rB ), b3RotateVector( dqA, cp->rA ) ) );
+			float s = b3Dot( ds, normal ) + cp->baseSeparation;
+			b3Vec3 vrA = b3Add( vA, b3Cross( wA, cp->rA ) );
+			b3Vec3 vrB = b3Add( vB, b3Cross( wB, cp->rB ) );
+			float vn = b3Dot( b3Sub( vrB, vrA ), normal );
+			if ( cp->normalMass > 0.0f && ( s <= 0.0f || vn + s * inv_h < 0.0f || cp->normalImpulse > 0.0f ) )
+			{
+				pushing += 1;
+			}
+		}
+	}
+
+	return contactConstraint->crushImpulse / (float)b3MaxInt( pushing, 1 );
+}
+
 // See b3SolveNormalCenterW: the normal impulse at the manifold's normal center, shared alike by its
 // points and added to their accumulated impulses, solved before the points.
 static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3ContactConstraint* contactConstraint, b3Vec3 dp,
 								 b3Quat dqA, b3Quat dqB, float inv_h, bool soft, b3Softness softness, float contactSpeed,
-								 b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB )
+								 float crushPoint, b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB )
 {
 	int pointCount = constraint->pointCount;
 	if ( pointCount < 2 || constraint->normalCenterMass == 0.0f )
@@ -430,11 +496,13 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 
 	float totalImpulse = 0.0f;
 	float minImpulse = FLT_MAX;
+	float maxImpulse = 0.0f;
 	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 	{
 		float impulse = constraint->points[pointIndex].normalImpulse;
 		totalImpulse += impulse;
 		minImpulse = b3MinFloat( minImpulse, impulse );
+		maxImpulse = b3MaxFloat( maxImpulse, impulse );
 	}
 
 	b3Vec3 normal = constraint->normal;
@@ -457,6 +525,13 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 	else
 	{
 		velocityBias = 0.0f;
+
+		// A crush zone keeps the speed it pushes the shapes apart with, see b3SolveContacts_Mesh
+		if ( contactConstraint->crushRebound > 0.0f && s < -B3_LINEAR_SLOP )
+		{
+			velocityBias =
+				b3MaxFloat( softness.massScale * softness.biasRate * ( s + B3_LINEAR_SLOP ), -contactConstraint->crushRebound );
+		}
 	}
 
 	b3Vec3 vrA = b3Add( *vA, b3Cross( *wA, rA ) );
@@ -464,6 +539,17 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 	float vn = b3Dot( b3Sub( vrB, vrA ), normal );
 	float centerImpulse = -constraint->normalCenterMass * ( massScale * vn + velocityBias ) - impulseScale * totalImpulse;
 	float share = b3MaxFloat( centerImpulse / pointCount, -minImpulse );
+
+	// A crush zone holds each point to its share of the zone's impulse, or the center to what keeps
+	// it from ending the sub-step deeper than the zone, if that is more: as for the points, but
+	// shared alike, so the stop at the end of the zone does not turn the body
+	if ( crushPoint < FLT_MAX )
+	{
+		float room = b3MaxFloat( s + contactConstraint->crushDepth, 0.0f );
+		float rigidShare = -constraint->normalCenterMass * ( vn + room * inv_h ) / pointCount;
+		share = b3MinFloat( share, b3MaxFloat( crushPoint - maxImpulse, rigidShare ) );
+		share = b3MaxFloat( share, -minImpulse );
+	}
 
 	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 	{
@@ -522,6 +608,12 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 		b3Vec3 dp = b3Sub( stateB->deltaPosition, stateA->deltaPosition );
 		b3Softness softness = contactConstraint->softness;
 
+		// Crush zone: the points share its force, and push apart no faster than its rebound speed
+		float crushPoint = b3CrushPointImpulse( contactConstraint, dp, dqA, dqB, vA, wA, vB, wB, inv_h );
+		float crushDepth = contactConstraint->crushDepth;
+		float pushSpeed = contactConstraint->crushRebound > 0.0f ? b3MinFloat( contactSpeed, contactConstraint->crushRebound )
+																 : contactSpeed;
+
 		for ( int j = 0; j < manifoldCount; ++j )
 		{
 			b3ManifoldConstraint* constraint = contactConstraint->constraints + j;
@@ -529,8 +621,8 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 			int pointCount = constraint->pointCount;
 			b3Vec3 normal = constraint->normal;
 
-			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, true, softness, contactSpeed, &vA, &wA, &vB,
-								 &wB );
+			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, true, softness, pushSpeed, crushPoint, &vA,
+								 &wA, &vB, &wB );
 
 			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 			{
@@ -558,7 +650,7 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 				else
 				{
 					// overlap bias is negative
-					velocityBias = b3MaxFloat( softness.massScale * softness.biasRate * s, -contactSpeed );
+					velocityBias = b3MaxFloat( softness.massScale * softness.biasRate * s, -pushSpeed );
 					massScale = softness.massScale;
 					impulseScale = softness.impulseScale;
 				}
@@ -571,8 +663,16 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 				// incremental normal impulse
 				float deltaImpulse = -cp->normalMass * ( massScale * vn + velocityBias ) - impulseScale * cp->normalImpulse;
 
-				// clamp the accumulated impulse
-				float newImpulse = b3MaxFloat( cp->normalImpulse + deltaImpulse, 0.0f );
+				// clamp the accumulated impulse: a crush zone holds it to its share, or to what keeps
+				// the point from ending the sub-step deeper than the zone, if that is more
+				float maxImpulse = FLT_MAX;
+				if ( crushPoint < FLT_MAX )
+				{
+					float room = b3MaxFloat( s + crushDepth, 0.0f );
+					float rigidImpulse = cp->normalImpulse - cp->normalMass * ( vn + room * inv_h );
+					maxImpulse = b3MaxFloat( crushPoint, rigidImpulse );
+				}
+				float newImpulse = b3ClampFloat( cp->normalImpulse + deltaImpulse, 0.0f, maxImpulse );
 				deltaImpulse = newImpulse - cp->normalImpulse;
 				cp->normalImpulse = newImpulse;
 
@@ -644,6 +744,13 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 		float friction = contactConstraint->friction;
 		float rollingResistance = contactConstraint->rollingResistance;
 
+		// Crush zone: the points share its force. Once the approach has stopped, the shapes keep the
+		// speed they are pushed apart with, up to the rebound speed, where a rigid contact gives it up.
+		float crushPoint = b3CrushPointImpulse( contactConstraint, dp, dqA, dqB, vA, wA, vB, wB, inv_h );
+		float crushDepth = contactConstraint->crushDepth;
+		float crushRebound = contactConstraint->crushRebound;
+		float pushRate = contactConstraint->softness.massScale * contactConstraint->softness.biasRate;
+
 		for ( int j = 0; j < manifoldCount; ++j )
 		{
 			b3ManifoldConstraint* constraint = contactConstraint->constraints + j;
@@ -651,8 +758,8 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 			int pointCount = constraint->pointCount;
 			b3Vec3 normal = constraint->normal;
 
-			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, false, contactConstraint->softness, 0.0f, &vA,
-								 &wA, &vB, &wB );
+			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, false, contactConstraint->softness, 0.0f,
+								 crushPoint, &vA, &wA, &vB, &wB );
 
 			float totalNormalImpulse = 0.0f;
 			float totalTwistLimit = 0.0f;
@@ -672,6 +779,10 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 
 				// speculative bias, zero when overlapped
 				float velocityBias = s > 0.0f ? s * inv_h : 0.0f;
+				if ( crushRebound > 0.0f && s < -B3_LINEAR_SLOP )
+				{
+					velocityBias = b3MaxFloat( pushRate * ( s + B3_LINEAR_SLOP ), -crushRebound );
+				}
 
 				// relative normal velocity at contact
 				b3Vec3 vrA = b3Add( vA, b3Cross( wA, rA ) );
@@ -681,8 +792,16 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 				// incremental normal impulse
 				float deltaImpulse = -cp->normalMass * ( vn + velocityBias );
 
-				// clamp the accumulated impulse
-				float newImpulse = b3MaxFloat( cp->normalImpulse + deltaImpulse, 0.0f );
+				// clamp the accumulated impulse: a crush zone holds it to its share, or to what keeps
+				// the point from ending the sub-step deeper than the zone, if that is more
+				float maxImpulse = FLT_MAX;
+				if ( crushPoint < FLT_MAX )
+				{
+					float room = b3MaxFloat( s + crushDepth, 0.0f );
+					float rigidImpulse = cp->normalImpulse - cp->normalMass * ( vn + room * inv_h );
+					maxImpulse = b3MaxFloat( crushPoint, rigidImpulse );
+				}
+				float newImpulse = b3ClampFloat( cp->normalImpulse + deltaImpulse, 0.0f, maxImpulse );
 				deltaImpulse = newImpulse - cp->normalImpulse;
 				cp->normalImpulse = newImpulse;
 				cp->totalNormalImpulse += newImpulse;
@@ -1450,6 +1569,12 @@ static void b3VisitStaticPoints_Overflow( b3StepContext* context, b3StaticPointF
 
 		bool bodyIsA = indexB == B3_NULL_INDEX;
 		if ( ( bodyIsA ? contactConstraint->invMassA : contactConstraint->invMassB ) == 0.0f )
+		{
+			continue;
+		}
+
+		// A body center stops the approach at once, which is what a crush zone does not do
+		if ( contactConstraint->crushImpulse > 0.0f )
 		{
 			continue;
 		}

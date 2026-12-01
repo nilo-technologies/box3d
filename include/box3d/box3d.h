@@ -1003,6 +1003,13 @@ B3_API void b3Shape_SetMeshRestOffset( b3ShapeId shapeId, float restOffset );
 /// Get the rest offset of a mesh shape, see b3ShapeDef::meshRestOffset.
 B3_API float b3Shape_GetMeshRestOffset( b3ShapeId shapeId );
 
+/// Set the crush zone of a shape, see b3ShapeCrush. A force of zero makes the shape rigid again.
+/// The shape's contacts are rebuilt and the bodies it touches wake.
+B3_API void b3Shape_SetCrush( b3ShapeId shapeId, b3ShapeCrush crush );
+
+/// Get the crush zone of a shape, see b3ShapeCrush.
+B3_API b3ShapeCrush b3Shape_GetCrush( b3ShapeId shapeId );
+
 /// Get the number of mesh surface materials.
 B3_API int b3Shape_GetMeshMaterialCount( b3ShapeId shapeId );
 

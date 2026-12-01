@@ -488,6 +488,9 @@ b3ShapeDef b3RecR_SHAPEDEF( b3RecReader* rdr )
 	def.updateBodyMass = b3RecR_BOOL( rdr );
 	def.enableSpeculativeContact = b3RecR_BOOL( rdr );
 	def.meshRestOffset = b3RecR_F32( rdr );
+	def.crush.force = b3RecR_F32( rdr );
+	def.crush.depth = b3RecR_F32( rdr );
+	def.crush.reboundSpeed = b3RecR_F32( rdr );
 	def.userData = NULL;
 	return def;
 }
@@ -1247,6 +1250,11 @@ static void b3RecDispatch_ShapeEnable( const b3RecArgs_ShapeEnable* a, b3RecRead
 static void b3RecDispatch_ShapeSetMeshRestOffset( const b3RecArgs_ShapeSetMeshRestOffset* a, b3RecReader* rdr )
 {
 	b3Shape_SetMeshRestOffset( b3RecMakeShapeId( rdr, a->shape ), a->restOffset );
+}
+
+static void b3RecDispatch_ShapeSetCrush( const b3RecArgs_ShapeSetCrush* a, b3RecReader* rdr )
+{
+	b3Shape_SetCrush( b3RecMakeShapeId( rdr, a->shape ), (b3ShapeCrush){ a->force, a->depth, a->reboundSpeed } );
 }
 
 // Joint creates: remap body ids in the def before calling the API.
