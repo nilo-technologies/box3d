@@ -184,7 +184,13 @@ b3WheeledVehicleDef b3DefaultWheeledVehicleDef( void )
 	};
 	for ( int i = 1; i < B3_MAX_VEHICLE_DIFFERENTIALS; ++i )
 	{
-		def.drivetrain.differentials[i] = (b3WheeledVehicleDifferential){ -1, -1, 0.0f, 0.5f, 1.0f };
+		def.drivetrain.differentials[i] = (b3WheeledVehicleDifferential){
+			.leftWheel = -1,
+			.rightWheel = -1,
+			.torqueRatio = 0.0f,
+			.leftRightSplit = 0.5f,
+			.limitedSlipRatio = 1.0f,
+		};
 	}
 	def.drivetrain.centerLimitedSlipRatio = 1.4f;
 

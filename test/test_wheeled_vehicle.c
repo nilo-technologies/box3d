@@ -1373,10 +1373,12 @@ static float SlideSpeedStop( float kmh, float slideSpeedGrip )
 		elapsed += VEHICLE_DT;
 	}
 
+	// A car still moving after 20 s has not stopped: its distance is not a stopping distance
+	bool stopped = b3WheeledVehicle_GetState( wheeledVehicleId ).speed <= 0.05f;
 	bool finite = WheeledVehicleIsFinite( wheeledVehicleId );
 	b3Vec3 end = b3ToVec3( b3Body_GetPosition( chassisId ) );
 	b3DestroyWorld( worldId );
-	return finite ? b3Distance( start, end ) : -1.0f;
+	return stopped && finite ? b3Distance( start, end ) : -1.0f;
 }
 
 // Grip that rises as the contact patch slides slower: off by default, and when on it helps a stop
