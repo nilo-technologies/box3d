@@ -466,7 +466,9 @@ B3_API b3SurfaceMaterial b3DefaultSurfaceMaterial( void );
 /// A crush zone: a shape that gives way when it hits the world hard, as the bodywork of a car
 /// does against a wall. A contact of the shape with a static body pushes with at most `force`, so
 /// the shape is slowed over a distance and not stopped within one step: the two overlap while it
-/// lasts, by up to `depth`, where the contact is rigid again. A contact that needs less than the
+/// lasts, by up to `depth`, where the contact is rigid again. The zone can be on either side of
+/// such a contact: on the nose of the car, or on the barrier it hits. With one on each, the
+/// smaller force and the larger rebound speed apply and the depths add up. A contact that needs less than the
 /// force, such as the shape resting on the ground, is solved as any other. Once the approach has
 /// stopped the shape is pushed back out and leaves at up to `reboundSpeed`.
 ///
@@ -487,7 +489,9 @@ typedef struct b3ShapeCrush
 	/// How far the shape can be pushed into what it hits before the contact is rigid, usually in meters.
 	float depth;
 
-	/// The most speed the shapes are pushed apart with after the hit, usually in meters per second.
+	/// The most speed the shape keeps from being pushed back out after the hit, usually in meters per
+	/// second. It is also the most speed it is pushed out with. At zero it keeps none, and is pushed
+	/// out of the overlap as from any other, at up to b3WorldDef::contactSpeed.
 	float reboundSpeed;
 } b3ShapeCrush;
 
@@ -597,7 +601,8 @@ typedef struct b3ShapeDef
 	/// flush on the mesh. Must be in [0, B3_SPECULATIVE_DISTANCE).
 	float meshRestOffset;
 
-	/// Crush zone, off by default. See b3ShapeCrush. For shapes on dynamic bodies; ignored for sensors.
+	/// Crush zone, off by default. See b3ShapeCrush. It works in contacts between a static body and
+	/// a dynamic one, on the shape of either. Ignored for sensors.
 	b3ShapeCrush crush;
 
 	/// Used internally to detect a valid definition. DO NOT SET.

@@ -1456,44 +1456,6 @@ float b3Shape_GetMeshRestOffset( b3ShapeId shapeId )
 	return shape->meshRestOffset;
 }
 
-void b3Shape_SetCrush( b3ShapeId shapeId, b3ShapeCrush crush )
-{
-	B3_ASSERT( b3IsValidFloat( crush.force ) && crush.force >= 0.0f );
-	B3_ASSERT( b3IsValidFloat( crush.depth ) && crush.depth >= 0.0f );
-	B3_ASSERT( b3IsValidFloat( crush.reboundSpeed ) && crush.reboundSpeed >= 0.0f );
-
-	b3World* world = b3GetUnlockedWorld( shapeId.world0 );
-	if ( world == NULL )
-	{
-		return;
-	}
-
-	b3Shape* shape = b3GetShape( world, shapeId );
-	if ( shape->crush.force == crush.force && shape->crush.depth == crush.depth &&
-		 shape->crush.reboundSpeed == crush.reboundSpeed )
-	{
-		return;
-	}
-
-	B3_REC( world, ShapeSetCrush, shapeId, crush.force, crush.depth, crush.reboundSpeed );
-	shape->crush = crush;
-
-	// A contact with a crush zone is solved with the overflow constraints (see b3AddContactToGraph),
-	// so the shape's contacts are rebuilt to move them there or back.
-	world->locked = true;
-	bool wakeBodies = true;
-	b3DestroyShapeContacts( world, shape, wakeBodies );
-	b3ValidateSolverSets( world );
-	world->locked = false;
-}
-
-b3ShapeCrush b3Shape_GetCrush( b3ShapeId shapeId )
-{
-	b3World* world = b3GetWorld( shapeId.world0 );
-	b3Shape* shape = b3GetShape( world, shapeId );
-	return shape->crush;
-}
-
 int b3Shape_GetMeshMaterialCount( b3ShapeId shapeId )
 {
 	b3World* world = b3GetWorld( shapeId.world0 );
@@ -1604,6 +1566,46 @@ void b3Shape_SetFilter( b3ShapeId shapeId, b3Filter filter, bool invokeContacts 
 
 	// note: this does not immediately update sensor overlaps. Instead sensor
 	// overlaps are updated the next time step
+}
+
+void b3Shape_SetCrush( b3ShapeId shapeId, b3ShapeCrush crush )
+{
+	B3_ASSERT( b3IsValidFloat( crush.force ) && crush.force >= 0.0f );
+	B3_ASSERT( b3IsValidFloat( crush.depth ) && crush.depth >= 0.0f );
+	B3_ASSERT( b3IsValidFloat( crush.reboundSpeed ) && crush.reboundSpeed >= 0.0f );
+
+	b3World* world = b3GetUnlockedWorld( shapeId.world0 );
+	if ( world == NULL )
+	{
+		return;
+	}
+
+	b3Shape* shape = b3GetShape( world, shapeId );
+	if ( shape->crush.force == crush.force && shape->crush.depth == crush.depth &&
+		 shape->crush.reboundSpeed == crush.reboundSpeed )
+	{
+		return;
+	}
+
+	B3_REC( world, ShapeSetCrush, shapeId, crush.force, crush.depth, crush.reboundSpeed );
+	shape->crush = crush;
+
+	// A contact with a crush zone is solved with the overflow constraints (see b3AddContactToGraph),
+	// so the shape's contacts are rebuilt to move them there or back. The proxy is moved in the
+	// broad-phase so the pairs are found again on the next step, also for a body that is at rest
+	// inside its fat AABB.
+	world->locked = true;
+	bool wakeBodies = true;
+	bool destroyProxy = false;
+	b3ResetProxy( world, shape, wakeBodies, destroyProxy );
+	world->locked = false;
+}
+
+b3ShapeCrush b3Shape_GetCrush( b3ShapeId shapeId )
+{
+	b3World* world = b3GetWorld( shapeId.world0 );
+	b3Shape* shape = b3GetShape( world, shapeId );
+	return shape->crush;
 }
 
 void b3Shape_EnableSensorEvents( b3ShapeId shapeId, bool flag )
