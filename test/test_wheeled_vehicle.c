@@ -2427,6 +2427,127 @@ static float SpoolTimeAt( const b3WheeledVehicleTurbo* turbo, float maxRpm )
 	return time;
 }
 
+// A full stop with ABS from 100 km/h on tires that lose this much grip off their best temperature,
+// set to a temperature as the brake goes on. Returns the distance, and the front left tire's
+// temperature at the end.
+static float TemperatureStop( float temperatureGrip, float temperature, float* endTemperature )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	def.assists.abs = true;
+	for ( int i = 0; i < def.wheelCount; ++i )
+	{
+		def.wheels[i].tire.temperatureGrip = temperatureGrip;
+	}
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
+	Step( worldId, 60 );
+
+	// The same run up for every case: the tires are at their best temperature until the brake
+	for ( int i = 0; i < def.wheelCount; ++i )
+	{
+		b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, i, def.wheels[i].tire.optimalTemperature );
+	}
+
+	int maxGear = 0;
+	bool inOrder;
+	float time = AccelerateTo( worldId, wheeledVehicleId, 100.0f * KMH, 30.0f, &maxGear, &inOrder );
+	if ( time < 0.0f )
+	{
+		b3DestroyWorld( worldId );
+		return -1.0f;
+	}
+
+	for ( int i = 0; i < def.wheelCount; ++i )
+	{
+		b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, i, temperature );
+	}
+
+	b3Vec3 start = b3ToVec3( b3Body_GetPosition( chassisId ) );
+	b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .brake = 1.0f } );
+	float elapsed = 0.0f;
+	while ( b3WheeledVehicle_GetState( wheeledVehicleId ).speed > 0.05f && elapsed < 20.0f )
+	{
+		Step( worldId, 1 );
+		elapsed += VEHICLE_DT;
+	}
+
+	bool finite = WheeledVehicleIsFinite( wheeledVehicleId );
+	b3Vec3 end = b3ToVec3( b3Body_GetPosition( chassisId ) );
+	*endTemperature = b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature;
+	b3DestroyWorld( worldId );
+	return finite ? b3Distance( start, end ) : -1.0f;
+}
+
+// Tire temperature: the tires warm with the work they do and cool toward the ambient temperature.
+// The grip does not depend on it by default; with temperatureGrip a cold tire and an overheated
+// one both take longer to stop than one at its best temperature.
+static int TireTemperatureTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	const b3WheeledVehicleTire* tire = &def.wheels[0].tire;
+	ENSURE( tire->temperatureGrip == 0.0f && tire->optimalTemperature == 85.0f && tire->ambientTemperature == 20.0f );
+	ENSURE( tire->heatCapacity > 0.0f );
+
+	// Off: the temperature is tracked, and the stop is the same whatever it is
+	float offEnd[2];
+	float off[2] = { TemperatureStop( 0.0f, 20.0f, offEnd ), TemperatureStop( 0.0f, 200.0f, offEnd + 1 ) };
+	printf( "    stop from 100 km/h, temperature grip off: %.2f m cold (tire ends at %.1f C), %.2f m hot\n", off[0], offEnd[0],
+			off[1] );
+	ENSURE( off[0] > 0.0f && off[0] == off[1] );
+
+	// Braking is work: the tire ends the stop warmer than it began, by degrees and not by hundreds
+	ENSURE( 20.5f < offEnd[0] && offEnd[0] < 60.0f );
+
+	// On: the best temperature stops shortest, and nearly as the tire without it does (it warms a
+	// little past its optimum on the way)
+	float end[3];
+	float best = TemperatureStop( 0.3f, 85.0f, end );
+	float cold = TemperatureStop( 0.3f, 20.0f, end + 1 );
+	float hot = TemperatureStop( 0.3f, 200.0f, end + 2 );
+	printf( "    with 30%% temperature grip: %.2f m at 85 C, %.2f m at 20 C, %.2f m at 200 C\n", best, cold, hot );
+	ENSURE( best > 0.0f && cold > 0.0f && hot > 0.0f );
+	ENSURE( fabsf( best - off[0] ) < 0.02f * off[0] );
+	ENSURE( cold > 1.1f * best && cold < 1.5f * best );
+	ENSURE( hot > 1.1f * best && hot < 1.5f * best );
+
+	// A parked car's tires cool toward the ambient temperature, asleep or not: 100 C falls by
+	// 1 - exp( -0.003 * 60 ), a sixth of the 80 degrees over the air, in a minute
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, NULL );
+	ENSURE( b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature == 20.0f );
+	Step( worldId, 120 );
+	b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, 0, 100.0f );
+	ENSURE( b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature == 100.0f );
+	Step( worldId, (int)( 60.0f / VEHICLE_DT ) );
+	float cooled = b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature;
+	float untouched = b3WheeledVehicle_GetWheelState( wheeledVehicleId, 1 ).temperature;
+	printf( "    parked for a minute: 100 C tire at %.1f C, a tire at ambient at %.2f C\n", cooled, untouched );
+	ENSURE( 85.0f < cooled && cooled < 88.5f );
+	ENSURE( fabsf( untouched - 20.0f ) < 0.01f );
+
+	// A value that is not a number falls back to ambient, and a reset returns the tire there
+	b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, 0, NAN );
+	ENSURE( b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature == 20.0f );
+	b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, 0, 150.0f );
+	b3WheeledVehicle_Reset( wheeledVehicleId, (b3Pos){ 0.0f, 0.6f, 0.0f }, b3Quat_identity );
+	ENSURE( b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature == 20.0f );
+
+	// No heat capacity: the tire holds the ambient temperature
+	b3WheeledVehicleWheelDef wheelDef = b3WheeledVehicle_GetWheel( wheeledVehicleId, 0 );
+	wheelDef.tire.heatCapacity = 0.0f;
+	wheelDef.tire.ambientTemperature = 35.0f;
+	b3WheeledVehicle_SetWheel( wheeledVehicleId, 0, wheelDef );
+	b3WheeledVehicle_SetTireTemperature( wheeledVehicleId, 0, 150.0f );
+	Step( worldId, 2 );
+	ENSURE( b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 ).temperature == 35.0f );
+
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
 static int TurboTest( void )
 {
 	// Naturally aspirated by default
@@ -2702,6 +2823,7 @@ int WheeledVehicleTest( void )
 	RUN_SUBTEST( WheelDataTest );
 	RUN_SUBTEST( MeshMaterialTest );
 	RUN_SUBTEST( TouchdownBrakeTest );
+	RUN_SUBTEST( TireTemperatureTest );
 	RUN_SUBTEST( TurboTest );
 	RUN_SUBTEST( BumpStopRestitutionTest );
 	RUN_SUBTEST( LevelRoofTest );
