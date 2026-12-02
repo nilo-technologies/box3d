@@ -148,6 +148,20 @@ typedef struct b3WheeledVehicleTire
 	/// degrees, 6.7 m/s at 100 km/h), and at the peak slip ratio at the car's speed times that ratio.
 	float slideSpeedReference;
 
+	/// Grip against the speed the wheel travels over the ground at, as a fraction. Every friction
+	/// coefficient is scaled by 1 + speedGrip / (1 + (speed / speedGripReference)^2), so the
+	/// coefficients themselves are what the tire has at high speed. A negative value takes grip away
+	/// at low speed: at -0.4 a tire standing still has 0.6 of its coefficients, one at
+	/// speedGripReference 0.8 of them, and one at three times that 0.96. That is how the cars of
+	/// some racing games behave, which brake and corner harder the faster they go. A positive value
+	/// does the opposite. Unlike slideSpeedGrip it does not look at how the tire slides, so it also
+	/// acts on a tire that grips: under ABS a braking tire does not slide, and slideSpeedGrip then
+	/// gives the same grip at every speed. 0 is off. From -0.9 to 2.
+	float speedGrip;
+
+	/// The speed at which half of speedGrip is left (m/s)
+	float speedGripReference;
+
 	/// How rounded the friction curves are, from 0 to 1. At 0 each curve is straight lines between
 	/// its three points. At 1 it is a smooth curve through the same points, as on a real tire: grip
 	/// builds 1.5 times as fast from no slip, eases into the peak, and eases from the peak into the
@@ -568,6 +582,20 @@ typedef struct b3WheeledVehicleAssists
 	/// How long the yaw rate takes to count as the car's own, so that yaw damping stops
 	/// resisting it (s)
 	float yawDampingTime;
+
+	/// Yaw acceleration limit: the most the yaw rate may change in a second while a wheel is on
+	/// the ground (rad/s^2). Unlike yaw damping it never pulls the yaw rate back toward an
+	/// earlier one: a car that has started to rotate carries on at the rate it has reached, so a
+	/// swing from lock to lock or a pendulum turn keeps its momentum, and the car only changes
+	/// its rotation more gradually. Below yawAccelerationLimitSpeed the limit rises with the
+	/// square of how far under that speed the car is, so it hardly acts at a walking pace. The
+	/// handbrake takes it away, as it does yaw damping. The cars of some racing games behave so
+	/// under their pad steering: one held its yaw acceleration to 2.4 rad/s^2 above 55 km/h.
+	/// 0 is off.
+	float yawAccelerationLimit;
+
+	/// The forward speed above which yawAccelerationLimit holds in full (m/s)
+	float yawAccelerationLimitSpeed;
 
 	/// Holds the car still at low speed with no throttle
 	bool stickyTire;

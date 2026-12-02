@@ -117,6 +117,11 @@ typedef struct b3WheeledVehicle
 
 	// The yaw rate the car has had lately, which yaw damping measures changes against (rad/s)
 	float yawReference;
+
+	// The yaw rate the yaw acceleration limit left the last step with, and the one it is holding
+	// the car to, which moves by at most the limit each step (rad/s)
+	float yawLimitRate;
+	float yawLimitTarget;
 } b3WheeledVehicle;
 
 b3DeclareArray( b3WheeledVehicle );

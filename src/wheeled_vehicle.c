@@ -144,6 +144,8 @@ b3WheeledVehicleWheelDef b3DefaultWheeledVehicleWheelDef( void )
 	def.tire.referenceLoad = 0.0f;
 	def.tire.slideSpeedGrip = 0.0f;
 	def.tire.slideSpeedReference = 3.0f;
+	def.tire.speedGrip = 0.0f;
+	def.tire.speedGripReference = 10.0f;
 	def.tire.curveRounding = 0.0f;
 	def.tire.temperatureGrip = 0.0f;
 	def.tire.optimalTemperature = 85.0f;
@@ -264,6 +266,8 @@ b3WheeledVehicleDef b3DefaultWheeledVehicleDef( void )
 	def.assists.maxTiltAngle = 0.0f;
 	def.assists.yawDamping = 0.0f;
 	def.assists.yawDampingTime = 0.3f;
+	def.assists.yawAccelerationLimit = 0.0f;
+	def.assists.yawAccelerationLimitSpeed = 15.0f;
 	def.assists.stickyTire = true;
 	def.assists.stickySpeed = 0.25f;
 	def.assists.stickyTime = 0.0f;
@@ -346,6 +350,8 @@ static b3WheeledVehicleWheelDef b3SanitizeWheel( b3WheeledVehicleWheelDef w )
 	t->referenceLoad = b3SanitizeFloat( t->referenceLoad, 0.0f, 1e7f, 0.0f );
 	t->slideSpeedGrip = b3SanitizeFloat( t->slideSpeedGrip, 0.0f, 2.0f, 0.0f );
 	t->slideSpeedReference = b3SanitizeFloat( t->slideSpeedReference, 0.01f, 1000.0f, 3.0f );
+	t->speedGrip = b3SanitizeFloat( t->speedGrip, -0.9f, 2.0f, 0.0f );
+	t->speedGripReference = b3SanitizeFloat( t->speedGripReference, 0.01f, 1000.0f, 10.0f );
 	t->curveRounding = b3SanitizeFloat( t->curveRounding, 0.0f, 1.0f, 0.0f );
 	t->temperatureGrip = b3SanitizeFloat( t->temperatureGrip, 0.0f, 0.95f, 0.0f );
 	t->optimalTemperature = b3SanitizeFloat( t->optimalTemperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, 85.0f );
@@ -473,6 +479,8 @@ static b3WheeledVehicleAssists b3SanitizeAssists( b3WheeledVehicleAssists a )
 	a.maxTiltAngle = b3SanitizeFloat( a.maxTiltAngle, 0.0f, B3_PI, 0.0f );
 	a.yawDamping = b3SanitizeFloat( a.yawDamping, 0.0f, FLT_MAX, 0.0f );
 	a.yawDampingTime = b3SanitizeFloat( a.yawDampingTime, 0.01f, 10.0f, 0.3f );
+	a.yawAccelerationLimit = b3SanitizeFloat( a.yawAccelerationLimit, 0.0f, FLT_MAX, 0.0f );
+	a.yawAccelerationLimitSpeed = b3SanitizeFloat( a.yawAccelerationLimitSpeed, 0.01f, 1000.0f, 15.0f );
 	a.stickySpeed = b3SanitizeFloat( a.stickySpeed, 0.0f, FLT_MAX, 0.0f );
 	a.stickyTime = b3SanitizeFloat( a.stickyTime, 0.0f, FLT_MAX, 0.0f );
 	a.absBrakeBias = b3SanitizeFloat( a.absBrakeBias, 0.0f, 1.0f, 0.0f );
@@ -950,6 +958,8 @@ void b3WheeledVehicle_Reset( b3WheeledVehicleId wheeledVehicleId, b3Pos position
 	v->absActive = false;
 	v->brakeSteerBlend = 0.0f;
 	v->yawReference = 0.0f;
+	v->yawLimitRate = 0.0f;
+	v->yawLimitTarget = 0.0f;
 }
 
 void b3WheeledVehicle_SetChassis( b3WheeledVehicleId wheeledVehicleId, b3WheeledVehicleChassis chassis )
@@ -1338,6 +1348,27 @@ static float b3TireSlideSpeedScale( const b3WheeledVehicleTire* tire, float slid
 	float reference = tire->slideSpeedReference;
 	float r2 = reference * reference;
 	return 1.0f + gain * r2 / ( r2 + slideLong * slideLong + slideLat * slideLat );
+}
+
+// The fastest a car's own tires can change its yaw rate (rad/s^2). A faster change seen by the
+// yaw acceleration limit is taken to be a hit, and only this much of it is held back.
+#define B3_YAW_LIMIT_TIRE_ACCEL 12.0f
+
+// Grip against the speed the wheel travels over the ground at: the friction coefficients scale by
+// 1 + gain / (1 + (speed / reference)^2), so they are what the tire has at high speed, and a
+// negative gain takes grip away at low speed. The speeds are along and across the wheel, so the
+// squared speed needs no square root. No transcendental functions, for determinism.
+static float b3TireSpeedScale( const b3WheeledVehicleTire* tire, float speedLong, float speedLat )
+{
+	float gain = tire->speedGrip;
+	if ( gain == 0.0f )
+	{
+		return 1.0f;
+	}
+
+	float reference = tire->speedGripReference;
+	float r2 = reference * reference;
+	return 1.0f + gain * r2 / ( r2 + speedLong * speedLong + speedLat * speedLat );
 }
 
 // Tire temperature. The work the tire does heats it, power in watts over its heat capacity, and it
@@ -2367,6 +2398,7 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		// reference is the static load on level ground, so the coefficients hold for a car at rest.
 		float ground = frame->groundScale * b3TireLoadScale( tire, load, wheel->sprungMass * gravity );
 		ground *= b3TireTemperatureScale( tire, wheel->temperature );
+		ground *= b3TireSpeedScale( tire, vLong, vLat );
 
 		// The work that heats the tire, from the forces of the last step. Across the wheel the
 		// contact patch slides at its own sideways speed. Along it the solver holds the patch still
@@ -2997,6 +3029,51 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 			// Off or in the air: nothing to resist when it comes back
 			v->yawReference = yawRate;
 		}
+	}
+
+	// Yaw acceleration limit. It holds the car to a target yaw rate that moves toward the one the
+	// car has by at most the limit times the step: the target only clips, so a rotation that is
+	// already there is kept, which is what lets a swing carry on. The tires change the yaw rate
+	// during the world step, after this runs, so the rate set here is the target less what the
+	// last step's tires added over the limit (the rate read now less the one this left), taken
+	// to be what the next step's will add. The rate read from step to step then moves by the
+	// limit, but for a step at the start of a sudden change, which the next step pays back. A
+	// change faster than tires can make (B3_YAW_LIMIT_TIRE_ACCEL) is a hit: the part over that is
+	// let through. Below the full speed the limit grows with the square of the speed's shortfall.
+	// In the air the target follows the car, and so it does while the handbrake is pulled: the
+	// handbrake is pulled to turn the car, as with yaw damping.
+	{
+		float read = b3Dot( angularVelocity, up );
+		if ( assists->yawAccelerationLimit > 0.0f && contactCount > 0 && handbrake <= 0.0f )
+		{
+			float speed = b3MaxFloat( b3AbsFloat( v->speed ), 0.01f );
+			float shortfall = assists->yawAccelerationLimitSpeed / speed;
+			float limit = assists->yawAccelerationLimit * b3MaxFloat( shortfall * shortfall, 1.0f );
+			float step = limit * dt;
+			float tireStep = B3_YAW_LIMIT_TIRE_ACCEL * dt;
+
+			// The target, with any hit passed through to it
+			float moved = read - v->yawLimitTarget;
+			float hit = moved - b3ClampFloat( moved, -tireStep, tireStep );
+			float target = v->yawLimitTarget + hit + b3ClampFloat( moved - hit, -step, step );
+
+			// What the tires will add next step over the limit, judged from the last step
+			float added = b3ClampFloat( read - v->yawLimitRate, -tireStep, tireStep );
+			float excess = added - b3ClampFloat( added, -step, step );
+
+			float shift = target - excess - read;
+			if ( shift != 0.0f )
+			{
+				w = b3MulAdd( w, shift, up );
+				modified = true;
+			}
+			v->yawLimitTarget = target;
+		}
+		else
+		{
+			v->yawLimitTarget = read;
+		}
+		v->yawLimitRate = b3Dot( w, up );
 	}
 
 	// Stuck: on the side or roof and nearly stopped
