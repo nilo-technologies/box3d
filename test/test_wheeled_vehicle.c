@@ -1341,7 +1341,7 @@ static int LoadSensitivityTest( void )
 }
 
 // A full stop with ABS from a speed, on tires with this much slide speed grip
-static float SlideSpeedStop( float kmh, float slideSpeedGrip )
+static float GripStop( float kmh, float slideSpeedGrip, float speedGrip )
 {
 	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
 	CreateFlatGround( worldId );
@@ -1350,6 +1350,7 @@ static float SlideSpeedStop( float kmh, float slideSpeedGrip )
 	for ( int i = 0; i < def.wheelCount; ++i )
 	{
 		def.wheels[i].tire.slideSpeedGrip = slideSpeedGrip;
+		def.wheels[i].tire.speedGrip = speedGrip;
 	}
 	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
 	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
@@ -1379,6 +1380,43 @@ static float SlideSpeedStop( float kmh, float slideSpeedGrip )
 	b3Vec3 end = b3ToVec3( b3Body_GetPosition( chassisId ) );
 	b3DestroyWorld( worldId );
 	return stopped && finite ? b3Distance( start, end ) : -1.0f;
+}
+
+static float SlideSpeedStop( float kmh, float slideSpeedGrip )
+{
+	return GripStop( kmh, slideSpeedGrip, 0.0f );
+}
+
+// Grip against the wheel's speed over the ground: off by default. A negative gain takes grip away
+// at low speed, so both stops are longer and the one from low speed by the larger share; a
+// positive gain shortens both, the slow one more.
+static int SpeedGripTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	ENSURE( def.wheels[0].tire.speedGrip == 0.0f && def.wheels[0].tire.speedGripReference == 10.0f );
+
+	float fast[3] = { GripStop( 100.0f, 0.0f, 0.0f ), GripStop( 100.0f, 0.0f, -0.3f ), GripStop( 100.0f, 0.0f, 0.3f ) };
+	float slow[3] = { GripStop( 40.0f, 0.0f, 0.0f ), GripStop( 40.0f, 0.0f, -0.3f ), GripStop( 40.0f, 0.0f, 0.3f ) };
+	printf( "    braking with abs, plain, with -0.3 and with 0.3 of speed grip: 100-0 km/h %.1f, %.1f and %.1f m, 40-0 km/h %.2f, %.2f and %.2f m\n",
+			fast[0], fast[1], fast[2], slow[0], slow[1], slow[2] );
+	for ( int i = 0; i < 3; ++i )
+	{
+		ENSURE( fast[i] > 0.0f && slow[i] > 0.0f );
+	}
+
+	// Less grip at low speed: longer stops, the slow one by the larger share, and never by more
+	// than the whole loss
+	ENSURE( fast[1] > fast[0] );
+	ENSURE( slow[1] > slow[0] );
+	ENSURE( slow[1] / slow[0] > fast[1] / fast[0] );
+	ENSURE( slow[1] < 1.02f * slow[0] / 0.7f );
+
+	// More grip at low speed: shorter stops, the slow one by the larger share
+	ENSURE( fast[2] < fast[0] );
+	ENSURE( slow[2] < slow[0] );
+	ENSURE( slow[2] / slow[0] < fast[2] / fast[0] );
+	ENSURE( slow[2] > 0.98f * slow[0] / 1.3f );
+	return 0;
 }
 
 // Grip that rises as the contact patch slides slower: off by default, and when on it helps a stop
@@ -1736,6 +1774,108 @@ static int YawDampingTest( void )
 
 	// The same turn once settled
 	ENSURE_SMALL( damped.settled - plain.settled, 0.02f * plain.settled );
+	return 0;
+}
+
+typedef struct YawLimitResult
+{
+	// Largest change of the yaw rate over three steps, over their time, while the limit holds
+	// (rad/s^2). The limit works from the change the last step made, so a sudden one gets through
+	// for a step and is taken back over the next: over three steps it holds.
+	float peakAcceleration;
+
+	// Yaw rate 1 s after the steer is thrown from one lock to the other, and the largest one after
+	float after;
+	float peak;
+
+	// Yaw rate in the settled turn before the throw
+	float settled;
+} YawLimitResult;
+
+// In a turn at 20 m/s on half the steer input, then thrown to half the other way: how the yaw
+// rate changes with this yaw acceleration limit, or with this much yaw damping
+static YawLimitResult ThrowSteerYaw( float limit, float yawDamping )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	CreateFlatGround( worldId );
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	def.assists.yawAccelerationLimit = limit;
+	def.assists.yawAccelerationLimitSpeed = 15.0f;
+	def.assists.yawDamping = yawDamping;
+	def.assists.counterSteer = 0.0f;
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.6f, 0.0f }, &def );
+	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
+	Step( worldId, 60 );
+
+	YawLimitResult result = { 0 };
+	int turnStart = 480, throwAt = 720;
+	float history[3] = { 0.0f, 0.0f, 0.0f };
+	float sense = 0.0f;
+	for ( int i = 0; i < 900; ++i )
+	{
+		b3WheeledVehicleState state = b3WheeledVehicle_GetState( wheeledVehicleId );
+		float forward = b3ClampFloat( 0.5f * ( 20.0f - state.speed ), -1.0f, 1.0f );
+		float steer = i < turnStart ? 0.0f : ( i < throwAt ? 0.5f : -0.5f );
+		b3WheeledVehicle_SetInput( wheeledVehicleId, (b3WheeledVehicleInput){ .forward = forward, .steer = steer } );
+		Step( worldId, 1 );
+
+		float yawRate = b3Body_GetAngularVelocity( chassisId ).y;
+		if ( i > turnStart + 3 && state.speed > 15.0f )
+		{
+			result.peakAcceleration = b3MaxFloat( result.peakAcceleration, fabsf( yawRate - history[i % 3] ) / ( 3.0f * VEHICLE_DT ) );
+		}
+		history[i % 3] = yawRate;
+
+		if ( throwAt - 30 <= i && i < throwAt )
+		{
+			result.settled += fabsf( yawRate ) / 30.0f;
+			sense = yawRate < 0.0f ? -1.0f : 1.0f;
+		}
+
+		// After the throw, the yaw rate the other way round from the first turn
+		if ( i == throwAt + 60 )
+		{
+			result.after = -sense * yawRate;
+		}
+
+		if ( i > throwAt )
+		{
+			result.peak = b3MaxFloat( result.peak, -sense * yawRate );
+		}
+	}
+
+	if ( WheeledVehicleIsFinite( wheeledVehicleId ) == false )
+	{
+		result.peakAcceleration = -1.0f;
+	}
+
+	b3DestroyWorld( worldId );
+	return result;
+}
+
+// Yaw acceleration limit: off by default; with it the yaw rate never changes faster than the
+// limit above its full speed, and the car still gets to the turn it would make. Yaw damping is
+// run beside it for the printout only
+static int YawAccelerationLimitTest( void )
+{
+	b3WheeledVehicleDef def = b3DefaultWheeledVehicleDef();
+	ENSURE( def.assists.yawAccelerationLimit == 0.0f && def.assists.yawAccelerationLimitSpeed == 15.0f );
+
+	YawLimitResult plain = ThrowSteerYaw( 0.0f, 0.0f );
+	YawLimitResult limited = ThrowSteerYaw( 1.5f, 0.0f );
+	YawLimitResult damped = ThrowSteerYaw( 0.0f, 6.0f );
+	printf( "    steer thrown lock to lock at 20 m/s, plain, with a limit of 1.5 rad/s^2 and with yaw damping of 6: peak yaw accel %.2f, "
+			"%.2f and %.2f rad/s^2; yaw rate 1 s after %.3f, %.3f and %.3f rad/s, peak %.3f, %.3f and %.3f\n",
+			plain.peakAcceleration, limited.peakAcceleration, damped.peakAcceleration, plain.after, limited.after, damped.after,
+			plain.peak, limited.peak, damped.peak );
+	ENSURE( plain.peakAcceleration > 0.0f && limited.peakAcceleration > 0.0f && damped.peakAcceleration > 0.0f );
+
+	// The plain car changes its rotation faster than the limit, and the limited one never does
+	ENSURE( plain.peakAcceleration > 2.0f );
+	ENSURE( limited.peakAcceleration <= 1.5f * 1.1f );
+
+	// It gets to the new turn all the same
+	ENSURE( limited.peak > 0.9f * plain.peak );
 	return 0;
 }
 
@@ -3144,8 +3284,10 @@ int WheeledVehicleTest( void )
 	RUN_SUBTEST( BrakeSteerGripTest );
 	RUN_SUBTEST( LoadSensitivityTest );
 	RUN_SUBTEST( SlideSpeedGripTest );
+	RUN_SUBTEST( SpeedGripTest );
 	RUN_SUBTEST( DifferentialLockTest );
 	RUN_SUBTEST( YawDampingTest );
+	RUN_SUBTEST( YawAccelerationLimitTest );
 	RUN_SUBTEST( SlopeHoldTest );
 	RUN_SUBTEST( DynamicGroundTest );
 	RUN_SUBTEST( RampJumpTest );
