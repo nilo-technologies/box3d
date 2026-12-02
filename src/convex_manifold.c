@@ -1269,7 +1269,7 @@ b3AxisQuery b3ComputeSeparatingAxis( const b3HullData* hullA, const b3HullData* 
 }
 
 void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
-							b3Transform transformBtoA, b3SATCache* cache, int simdWidth )
+							b3Transform transformBtoA, b3SATCache* cache, int simdWidth, bool keepAxis )
 {
 	manifold->pointCount = 0;
 
@@ -1277,6 +1277,11 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 	{
 		return;
 	}
+
+	// The axis is kept only once the hulls are deep in, past ten times the linear slop (5 cm). A
+	// contact that starts, or one that has come back out, finds its axis again where the axis of
+	// least overlap is still the one the hulls meet on.
+	keepAxis = keepAxis && cache->separation < -10.0f * B3_LINEAR_SLOP;
 
 	// Work in shapeA coordinates
 	float speculativeDistance = B3_SPECULATIVE_DISTANCE;
@@ -1327,9 +1332,10 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 
 			b3SATCache localCache = { 0 };
 			bool touching = b3BuildFaceAContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
-			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
+			if ( touching == true && ( keepAxis || b3AbsFloat( cache->separation - localCache.separation ) < linearSlop ) )
 			{
 				// Cache hit, contact points generated
+				cache->separation = keepAxis ? localCache.separation : cache->separation;
 				cache->hit = 1;
 				return;
 			}
@@ -1366,9 +1372,10 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 
 			b3SATCache localCache = { 0 };
 			bool touching = b3BuildFaceBContact( manifold, capacity, hullA, hullB, transformBtoA, faceQuery, &localCache );
-			if ( touching == true && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
+			if ( touching == true && ( keepAxis || b3AbsFloat( cache->separation - localCache.separation ) < linearSlop ) )
 			{
 				// Cache hit, contact points generated
+				cache->separation = keepAxis ? localCache.separation : cache->separation;
 				cache->hit = 1;
 				return;
 			}
@@ -1442,9 +1449,10 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 					bool touching = b3BuildEdgeContact( manifold, hullA, hullB, transformBtoA, edgeQuery, &localCache );
 
 					// This separation tolerance may have a big impact on performance in some benchmarks.
-					if ( touching && b3AbsFloat( cache->separation - localCache.separation ) < linearSlop )
+					if ( touching && ( keepAxis || b3AbsFloat( cache->separation - localCache.separation ) < linearSlop ) )
 					{
 						// Cache hit, contact point generated
+						cache->separation = keepAxis ? localCache.separation : cache->separation;
 						cache->hit = 1;
 						return;
 					}
@@ -1598,5 +1606,5 @@ void b3CollideHullsAtWidth( b3LocalManifold* manifold, int capacity, const b3Hul
 void b3CollideHulls( b3LocalManifold* manifold, int capacity, const b3HullData* hullA, const b3HullData* hullB,
 					 b3Transform transformBtoA, b3SATCache* cache )
 {
-	b3CollideHullsAtWidth( manifold, capacity, hullA, hullB, transformBtoA, cache, b3GetSIMDWidth() );
+	b3CollideHullsAtWidth( manifold, capacity, hullA, hullB, transformBtoA, cache, b3GetSIMDWidth(), false );
 }

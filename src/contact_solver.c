@@ -137,8 +137,7 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 			contactConstraint->restitution = contact->restitution;
 			contactConstraint->rollingResistance = contact->rollingResistance;
 
-			// Crush zone, against a static body only: the weaker of the two shapes gives way, over
-			// the depth of both.
+			// Crush zone: the weaker of the two shapes gives way, over the depth of both
 			{
 				const b3ShapeCrush crushA = b3Array_Get( world->shapes, contact->shapeIdA )->crush;
 				const b3ShapeCrush crushB = b3Array_Get( world->shapes, contact->shapeIdB )->crush;
@@ -146,14 +145,14 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 				float force = 0.0f;
 				float depth = 0.0f;
 				float rebound = 0.0f;
-				if ( againstStatic && crushA.force > 0.0f )
+				if ( crushA.force > 0.0f )
 				{
 					force = crushA.force;
 					depth = crushA.depth;
 					rebound = crushA.reboundSpeed;
 				}
 
-				if ( againstStatic && crushB.force > 0.0f )
+				if ( crushB.force > 0.0f )
 				{
 					force = force > 0.0f ? b3MinFloat( force, crushB.force ) : crushB.force;
 					depth += crushB.depth;
@@ -163,6 +162,7 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 				contactConstraint->crushImpulse = force * context->h;
 				contactConstraint->crushDepth = depth;
 				contactConstraint->crushRebound = rebound;
+				contactConstraint->crushLevel = force > 0.0f && againstStatic == false;
 
 				// What a crush zone gives back is its rebound speed, not a share of the speed it was hit with
 				if ( force > 0.0f )
@@ -545,9 +545,12 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 	// shared alike, so the stop at the end of the zone does not turn the body
 	if ( crushPoint < FLT_MAX )
 	{
+		// Leveled points differ to hold the faces level (see b3LevelCrushPoints): the zone caps
+		// their mean, not the largest
+		float held = contactConstraint->crushLevel ? totalImpulse / pointCount : maxImpulse;
 		float room = b3MaxFloat( s + contactConstraint->crushDepth, 0.0f );
 		float rigidShare = -constraint->normalCenterMass * ( vn + room * inv_h ) / pointCount;
-		share = b3MinFloat( share, b3MaxFloat( crushPoint - maxImpulse, rigidShare ) );
+		share = b3MinFloat( share, b3MaxFloat( crushPoint - held, rigidShare ) );
 		share = b3MaxFloat( share, -minImpulse );
 	}
 
@@ -565,6 +568,11 @@ static void b3SolveNormalCenter( b3ManifoldConstraint* constraint, const b3Conta
 
 // Merged normal and friction loops. This is much more stable for the Jenga stack.
 // Solve the non-penetration constraints with the soft bias. No friction and no restitution.
+static void b3LevelCrushPoints( b3ManifoldConstraint* constraint, const b3ContactConstraint* contactConstraint, b3Vec3 dp,
+								b3Quat dqA, b3Quat dqB, float inv_h, bool soft, b3Softness softness, float pushSpeed,
+								float crushPoint, b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB, float* totalNormalImpulse,
+								float* totalTwistLimit );
+
 void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 {
 	b3World* world = context->world;
@@ -623,6 +631,14 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 
 			b3SolveNormalCenter( constraint, contactConstraint, dp, dqA, dqB, inv_h, true, softness, pushSpeed, crushPoint, &vA,
 								 &wA, &vB, &wB );
+
+			if ( contactConstraint->crushLevel && pointCount >= 2 )
+			{
+				float unusedTotal = 0.0f, unusedTwist = 0.0f;
+				b3LevelCrushPoints( constraint, contactConstraint, dp, dqA, dqB, inv_h, true, softness, pushSpeed, crushPoint, &vA,
+									&wA, &vB, &wB, &unusedTotal, &unusedTwist );
+				continue;
+			}
 
 			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
 			{
@@ -700,6 +716,180 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 	}
 }
 
+// The points of a manifold of a crush zone between two moving bodies (see crushLevel): each takes
+// the change a rigid point would, less the mean of the changes, so they move impulse between them
+// and leave the total, which the center holds to the zone's force (see b3SolveNormalCenter), as it
+// was. A crushing face pushes harder where it is pushed in further: the two bodies do not turn
+// against each other across it, as they would if the points shared the force alike, which puts it
+// at their middle, at bumper height, well above a car's center of mass. Changes are found for all
+// points first and then applied (Jacobi), so that they sum to zero. `soft` is the pushing pass,
+// with the contact softness, and otherwise the relax pass, whose totals are kept for friction.
+static void b3LevelCrushPoints( b3ManifoldConstraint* constraint, const b3ContactConstraint* contactConstraint, b3Vec3 dp,
+								b3Quat dqA, b3Quat dqB, float inv_h, bool soft, b3Softness softness, float pushSpeed,
+								float crushPoint, b3Vec3* vA, b3Vec3* wA, b3Vec3* vB, b3Vec3* wB, float* totalNormalImpulse,
+								float* totalTwistLimit )
+{
+	int pointCount = constraint->pointCount;
+	B3_ASSERT( 2 <= pointCount && pointCount <= B3_MAX_MANIFOLD_POINTS );
+	b3Vec3 normal = constraint->normal;
+	float mA = contactConstraint->invMassA;
+	b3Matrix3 iA = contactConstraint->invIA;
+	float mB = contactConstraint->invMassB;
+	b3Matrix3 iB = contactConstraint->invIB;
+	float crushRebound = contactConstraint->crushRebound;
+	float pushRate = softness.massScale * softness.biasRate;
+
+	float change[B3_MAX_MANIFOLD_POINTS];
+	float error[B3_MAX_MANIFOLD_POINTS];
+	float relax[B3_MAX_MANIFOLD_POINTS];
+	bool overlap[B3_MAX_MANIFOLD_POINTS];
+	float meanChange = 0.0f;
+	float meanError = 0.0f;
+	float meanHeld = 0.0f;
+	float meanRigid = 0.0f;
+	int overlapCount = 0;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		const b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+		b3Vec3 ds = b3Add( dp, b3Sub( b3RotateVector( dqB, cp->rB ), b3RotateVector( dqA, cp->rA ) ) );
+		float s = b3Dot( ds, normal ) + cp->baseSeparation;
+		overlap[pointIndex] = s <= 0.0f;
+
+		float velocityBias, massScale = 1.0f, impulseScale = 0.0f;
+		if ( s > 0.0f )
+		{
+			velocityBias = s * inv_h;
+		}
+		else if ( soft )
+		{
+			velocityBias = b3MaxFloat( pushRate * s, -pushSpeed );
+			massScale = softness.massScale;
+			impulseScale = softness.impulseScale;
+		}
+		else
+		{
+			velocityBias = 0.0f;
+			if ( crushRebound > 0.0f && s < -B3_LINEAR_SLOP )
+			{
+				velocityBias = b3MaxFloat( pushRate * ( s + B3_LINEAR_SLOP ), -crushRebound );
+			}
+		}
+
+		b3Vec3 vrA = b3Add( *vA, b3Cross( *wA, cp->rA ) );
+		b3Vec3 vrB = b3Add( *vB, b3Cross( *wB, cp->rB ) );
+		float vn = b3Dot( b3Sub( vrB, vrA ), normal );
+		error[pointIndex] = massScale * vn + velocityBias;
+		relax[pointIndex] = impulseScale * cp->normalImpulse;
+		change[pointIndex] = -cp->normalMass * error[pointIndex] - relax[pointIndex];
+		if ( overlap[pointIndex] )
+		{
+			meanChange += change[pointIndex];
+			meanError += error[pointIndex];
+			meanHeld += cp->normalImpulse;
+			// what keeps the point from ending the sub-step deeper than the zone
+			float room = b3MaxFloat( s + contactConstraint->crushDepth, 0.0f );
+			meanRigid += -cp->normalMass * ( vn + room * inv_h );
+			overlapCount += 1;
+		}
+	}
+	float invOverlap = overlapCount > 0 ? 1.0f / overlapCount : 0.0f;
+	meanChange *= invOverlap;
+	meanError *= invOverlap;
+	meanHeld *= invOverlap;
+	meanRigid *= invOverlap;
+
+	// What the points add to their mean, on top of moving impulse between them. Where the center
+	// solves the manifold (see b3SolveNormalCenter) it does the adding, held to the zone's force,
+	// and the points only give up what a rigid contact would not push, as when the approach has
+	// stopped and the impulse warm started from the last step is too much: the center alone can
+	// take away no more than its weakest point holds, and what stays would throw the bodies apart.
+	// A manifold too tilted for the center adds here, held to the zone's force the same way, or to
+	// what stops it at the end of the zone, if that is more. A change made at every point at once
+	// moves the bodies up to as many times as far as one point's mass expects, so it is shared out:
+	// half where it is only given up, a point's share where it adds.
+	float meanAdded = 0.5f * b3MinFloat( meanChange, 0.0f );
+	if ( constraint->normalCenterMass == 0.0f )
+	{
+		meanAdded = b3MinFloat( meanChange * invOverlap, b3MaxFloat( crushPoint - meanHeld, meanRigid * invOverlap ) );
+	}
+
+	// Only the points that overlap level against each other. One that does not yet is held off as
+	// any point is: leveled with the others, its bias would turn the bodies to pull it in.
+	// The impulse they move between them answers how much faster one point closes than the mean:
+	// a turn of one body against the other. Points that close alike move none, whatever their
+	// masses, which differ with their lever arms. Found together, the changes over-correct the
+	// turn: each point's mass counts the other points as still, and a pair of opposite changes
+	// turns the bodies up to twice as much as either alone, as at a corner far from the center of
+	// mass. Half of each is never more than the turn.
+	float meanTurn = 0.0f;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		if ( overlap[pointIndex] )
+		{
+			const b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+			change[pointIndex] = -cp->normalMass * ( error[pointIndex] - meanError ) - relax[pointIndex];
+			meanTurn += change[pointIndex];
+		}
+	}
+	meanTurn *= invOverlap;
+
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		if ( overlap[pointIndex] )
+		{
+			change[pointIndex] = 0.5f * ( change[pointIndex] - meanTurn ) + meanAdded;
+		}
+	}
+
+	// Past the mean they add, the overlapping points' changes sum to zero. One that would go below
+	// zero is held at zero, and what that adds is taken back from the overlapping points that push.
+	float added = 0.0f;
+	int pushing = 0;
+	float impulse[B3_MAX_MANIFOLD_POINTS];
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		float oldImpulse = constraint->points[pointIndex].normalImpulse;
+		float wanted = oldImpulse + change[pointIndex];
+		if ( overlap[pointIndex] )
+		{
+			impulse[pointIndex] = b3MaxFloat( wanted, 0.0f );
+			added += impulse[pointIndex] - wanted;
+			pushing += impulse[pointIndex] > 0.0f ? 1 : 0;
+		}
+		else
+		{
+			// A point about to touch is capped by the zone as any crush point is (see
+			// b3CrushPointImpulse): it would otherwise stop the whole approach at once
+			impulse[pointIndex] = b3ClampFloat( wanted, 0.0f, crushPoint );
+		}
+	}
+
+	float takeBack = pushing > 0 ? added / pushing : 0.0f;
+	for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+	{
+		b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
+		float newImpulse = impulse[pointIndex];
+		if ( overlap[pointIndex] && newImpulse > 0.0f )
+		{
+			newImpulse = b3MaxFloat( newImpulse - takeBack, 0.0f );
+		}
+		float deltaImpulse = newImpulse - cp->normalImpulse;
+		cp->normalImpulse = newImpulse;
+		if ( soft == false )
+		{
+			cp->totalNormalImpulse += newImpulse;
+			*totalNormalImpulse += newImpulse;
+			*totalTwistLimit += cp->leverArm * newImpulse;
+		}
+
+		b3Vec3 P = b3MulSV( deltaImpulse, normal );
+		*vA = b3MulSub( *vA, mA, P );
+		*wA = b3Sub( *wA, b3MulMV( iA, b3Cross( cp->rA, P ) ) );
+		*vB = b3MulAdd( *vB, mB, P );
+		*wB = b3Add( *wB, b3MulMV( iB, b3Cross( cp->rB, P ) ) );
+	}
+}
+
 // Solve contacts: normal, friction and rolling resistance.
 void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 {
@@ -764,7 +954,16 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
 			float totalNormalImpulse = 0.0f;
 			float totalTwistLimit = 0.0f;
 
-			for ( int pointIndex = 0; pointIndex < pointCount; ++pointIndex )
+			// A crush zone between two moving bodies levels its points instead (see b3LevelCrushPoints)
+			int scalarPoints = pointCount;
+			if ( contactConstraint->crushLevel && pointCount >= 2 )
+			{
+				b3LevelCrushPoints( constraint, contactConstraint, dp, dqA, dqB, inv_h, false, contactConstraint->softness, 0.0f,
+									crushPoint, &vA, &wA, &vB, &wB, &totalNormalImpulse, &totalTwistLimit );
+				scalarPoints = 0;
+			}
+
+			for ( int pointIndex = 0; pointIndex < scalarPoints; ++pointIndex )
 			{
 				b3ManifoldConstraintPoint* cp = constraint->points + pointIndex;
 

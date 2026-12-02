@@ -1275,9 +1275,64 @@ static CrushResult ThrowCube( b3ShapeCrush crush, bool staticTarget, bool onTarg
 	return result;
 }
 
+typedef struct OffsetHit
+{
+	// The fastest the block and the cube turned against each other (rad/s), the fastest the block
+	// turned, and the most speed the cube lost in one step
+	float relativeTurn;
+	float turn;
+	float hardest;
+} OffsetHit;
+
+// The 1000 kg cube thrown at 10 m/s, without gravity, at a free block of 8000 kg whose center is
+// `offset` below the cube's path, with the zone on the cube
+static OffsetHit ThrowCubeAbove( b3ShapeCrush crush, float offset )
+{
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	worldDef.gravity = b3Vec3_zero;
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+
+	b3BodyDef blockDef = b3DefaultBodyDef();
+	blockDef.type = b3_dynamicBody;
+	blockDef.position = (b3Pos){ 1.0f, -offset, 0.0f };
+	b3BodyId blockId = b3CreateBody( worldId, &blockDef );
+	b3BoxHull block = b3MakeBoxHull( 1.0f, 1.0f, 1.0f );
+	b3ShapeDef blockShapeDef = b3DefaultShapeDef();
+	b3CreateHullShape( blockId, &blockShapeDef, &block.base );
+
+	const float speed = 10.0f;
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ -1.0f, 0.0f, 0.0f };
+	bodyDef.linearVelocity = (b3Vec3){ speed, 0.0f, 0.0f };
+	b3BodyId bodyId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull cube = b3MakeCubeHull( 0.5f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	shapeDef.crush = crush;
+	b3CreateHullShape( bodyId, &shapeDef, &cube.base );
+
+	OffsetHit result = { 0.0f, 0.0f, 0.0f };
+	float last = speed;
+	for ( int i = 0; i < 30; ++i )
+	{
+		b3World_Step( worldId, 1.0f / 60.0f, 4 );
+		float v = b3Body_GetLinearVelocity( bodyId ).x;
+		result.hardest = b3MaxFloat( result.hardest, last - v );
+		last = v;
+		float blockTurn = b3Body_GetAngularVelocity( blockId ).z;
+		float cubeTurn = b3Body_GetAngularVelocity( bodyId ).z;
+		result.relativeTurn = b3MaxFloat( result.relativeTurn, b3AbsFloat( blockTurn - cubeTurn ) );
+		result.turn = b3MaxFloat( result.turn, b3AbsFloat( blockTurn ) );
+	}
+
+	b3DestroyWorld( worldId );
+	return result;
+}
+
 // b3ShapeDef::crush: a shape with a crush zone is slowed by the zone's force over several steps
 // where a rigid one stops within a step, overlaps a static body by no more than the zone's depth
-// and leaves at its rebound speed or less. Against a dynamic body, and at rest, nothing changes.
+// and leaves at its rebound speed or less, against a static body or a dynamic one. At rest
+// nothing changes.
 static int ShapeCrushTest( void )
 {
 	b3ShapeDef def = b3DefaultShapeDef();
@@ -1313,11 +1368,33 @@ static int ShapeCrushTest( void )
 	ENSURE( barrier.stopSteps == soft.stopSteps );
 	ENSURE_SMALL( barrier.deepest - soft.deepest, 1.0e-3f );
 
-	// Against a dynamic body the contact is rigid: one step takes the whole exchange
+	// Against a dynamic body the zone gives way the same: the block, 64 times as heavy, slows the
+	// cube about as the wall does, where a rigid contact takes the whole exchange in one step
 	CrushResult pair = ThrowCube( zone, false, false, false );
 	CrushResult rigidPair = ThrowCube( none, false, false, false );
-	ENSURE_SMALL( pair.hardest - rigidPair.hardest, 0.05f );
-	ENSURE( pair.hardest > 5.0f );
+	printf( "crush pair: rigid %d steps %.2f m/s a step, zone %d steps %.2f m/s a step, back at %.2f m/s\n",
+			rigidPair.stopSteps, rigidPair.hardest, pair.stopSteps, pair.hardest, pair.after );
+	ENSURE( rigidPair.stopSteps <= 1 && rigidPair.hardest > 5.0f );
+	ENSURE( 2 <= pair.stopSteps && pair.stopSteps <= 4 );
+	ENSURE( pair.hardest < 1.3f * 200.0f * timeStep );
+	ENSURE( -1.05f < pair.after && pair.after < -0.4f );
+
+	// Hit above the center of mass of a free block, the zone gives way as against the wall and the
+	// two do not turn against each other across the face, as with a rigid contact: its points push
+	// hardest where the faces close fastest. Pushing alike, they put the force at their middle and
+	// the block turned against the cube three times as fast as with a rigid contact (0.6 to 1.2 rad/s).
+	// The block itself turns as it does from a rigid hit: the zone spreads the same impulse over time.
+	for ( int k = 0; k < 3; ++k )
+	{
+		float offset = 0.25f + 0.25f * k;
+		OffsetHit rigidHit = ThrowCubeAbove( none, offset );
+		OffsetHit softHit = ThrowCubeAbove( zone, offset );
+		printf( "crush %.2f m above: rigid %.3f against %.3f rad/s %.2f m/s, zone %.3f against %.3f rad/s %.2f m/s\n", offset,
+				rigidHit.relativeTurn, rigidHit.turn, rigidHit.hardest, softHit.relativeTurn, softHit.turn, softHit.hardest );
+		ENSURE( rigidHit.hardest > 5.0f && softHit.hardest < 1.3f * 200.0f * timeStep );
+		ENSURE( softHit.relativeTurn < rigidHit.relativeTurn + 0.05f );
+		ENSURE( b3AbsFloat( softHit.turn - rigidHit.turn ) < 0.1f * rigidHit.turn + 0.01f );
+	}
 
 	// At rest on the ground the zone carries the cube without giving way. Setting it rebuilds the
 	// cube's contact with the ground: the cube must not drop while that happens.

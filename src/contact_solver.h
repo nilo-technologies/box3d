@@ -59,6 +59,10 @@ typedef struct b3ContactConstraint
 	float crushImpulse;
 	float crushDepth;
 	float crushRebound;
+	// A crush zone between two moving bodies: the zone's impulse caps each manifold's total, and its
+	// points still share it as a rigid contact would, so the two bodies do not turn against each
+	// other across the face (see b3LevelCrushPoints)
+	bool crushLevel;
 	int manifoldCount;
 } b3ContactConstraint;
 
