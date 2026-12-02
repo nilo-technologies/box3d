@@ -1313,6 +1313,15 @@ static float b3WheelCastCallback( b3ShapeId shapeId, b3Pos point, b3Vec3 normal,
 		{
 			return -1.0f;
 		}
+
+		// A wheel that starts inside a dynamic body, another car most often, has run into it: it is
+		// not standing on it. Taken for ground it put the suspension past its bump stop, which threw
+		// the car up at the stop's full force. The bodies' own contact deals with the overlap.
+		b3Body* body = b3Array_Get( ctx->world->bodies, shape->bodyId );
+		if ( body->type == b3_dynamicBody )
+		{
+			return -1.0f;
+		}
 		normal = ctx->up;
 	}
 

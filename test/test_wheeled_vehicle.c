@@ -2244,6 +2244,49 @@ static uint32_t HashBytes( uint32_t hash, const void* data, int size )
 	return hash;
 }
 
+// A wheel whose cast starts inside a dynamic body, as when a car runs into another, has run into it
+// and is not standing on it: it stays on the ground below, and the car is not thrown up
+static int WheelInsideBodyTest( void )
+{
+	b3WorldId worldId = CreateWheeledVehicleWorld( 1 );
+	b3BodyId groundId = CreateFlatGround( worldId );
+	b3WheeledVehicleId wheeledVehicleId = CreateCar( worldId, (b3Pos){ 0.0f, 0.9f, 0.0f }, NULL );
+	b3BodyId chassisId = b3WheeledVehicle_GetChassisBody( wheeledVehicleId );
+	Step( worldId, 120 );
+	float rideHeight = b3ToVec3( b3Body_GetPosition( chassisId ) ).y;
+
+	// A loose pillar around the front left wheel, from the ground to above the chassis. A filter
+	// joint keeps it out of the chassis, so only the wheel meets it.
+	b3Vec3 wheel = b3ToVec3( b3WheeledVehicle_GetWheelTransform( wheeledVehicleId, 0 ).p );
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ wheel.x, 0.75f, wheel.z };
+	b3BodyId pillarId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull box = b3MakeBoxHull( 0.6f, 0.75f, 0.6f );
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3CreateHullShape( pillarId, &shapeDef, &box.base );
+	b3FilterJointDef filterDef = b3DefaultFilterJointDef();
+	filterDef.base.bodyIdA = chassisId;
+	filterDef.base.bodyIdB = pillarId;
+	b3CreateFilterJoint( worldId, &filterDef );
+
+	float maxRise = 0.0f;
+	for ( int i = 0; i < 30; ++i )
+	{
+		Step( worldId, 1 );
+		b3WheeledVehicleWheelState ws = b3WheeledVehicle_GetWheelState( wheeledVehicleId, 0 );
+		ENSURE( ws.hasContact );
+		ENSURE( B3_ID_EQUALS( b3Shape_GetBody( ws.groundShapeId ), groundId ) );
+		maxRise = b3MaxFloat( maxRise, b3ToVec3( b3Body_GetPosition( chassisId ) ).y - rideHeight );
+	}
+
+	printf( "    rose %.3f m with a wheel inside a loose pillar\n", maxRise );
+	ENSURE( maxRise < 0.02f );
+	ENSURE( WheeledVehicleIsFinite( wheeledVehicleId ) );
+	b3DestroyWorld( worldId );
+	return 0;
+}
+
 static uint32_t DeterminismRun( int workerCount )
 {
 	b3WorldId worldId = CreateWheeledVehicleWorld( workerCount );
@@ -3290,6 +3333,7 @@ int WheeledVehicleTest( void )
 	RUN_SUBTEST( YawAccelerationLimitTest );
 	RUN_SUBTEST( SlopeHoldTest );
 	RUN_SUBTEST( DynamicGroundTest );
+	RUN_SUBTEST( WheelInsideBodyTest );
 	RUN_SUBTEST( RampJumpTest );
 	RUN_SUBTEST( CurbStrikeTest );
 	RUN_SUBTEST( RobustnessTest );
