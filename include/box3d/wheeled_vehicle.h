@@ -184,7 +184,7 @@ typedef struct b3WheeledVehicleTire
 	float heatCapacity;
 
 	/// The share of its heat above ambientTemperature that the tire loses each second standing
-	/// still (1/s). At 0.003 a hot tire on a parked car takes about 5 minutes to lose two thirds
+	/// still (1/s). At 0.003 a hot tire on a parked car takes about 6 minutes to lose two thirds
 	/// of it.
 	float coolingRate;
 
