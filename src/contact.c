@@ -529,8 +529,18 @@ static bool b3ComputeConvexManifold( b3World* world, int workerIndex, b3Contact*
 		else
 		{
 			B3_ASSERT( typeB == b3_hullShape );
+
+			// A crush zone against another moving body keeps the axis the two met on (see b3ShapeCrush)
+			bool keepAxis = false;
+			if ( shapeA->crush.force > 0.0f || shapeB->crush.force > 0.0f )
+			{
+				b3BodyType bodyTypeA = b3Array_Get( world->bodies, shapeA->bodyId )->type;
+				b3BodyType bodyTypeB = b3Array_Get( world->bodies, shapeB->bodyId )->type;
+				keepAxis = bodyTypeA != b3_staticBody && bodyTypeB != b3_staticBody;
+			}
+
 			b3CollideHullsAtWidth( &geomManifold, pointCapacity, shapeA->hull, shapeB->hull, transformBtoA, &cache->satCache,
-								   world->simdWidth );
+								   world->simdWidth, keepAxis );
 			world->taskContexts.data[workerIndex].satCallCount += 1;
 			world->taskContexts.data[workerIndex].satCacheHitCount += cache->satCache.hit;
 		}

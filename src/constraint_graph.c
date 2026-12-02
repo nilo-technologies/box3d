@@ -93,12 +93,12 @@ void b3AddContactToGraph( b3World* world, b3Contact* contact )
 	b3BodyType typeB = bodyB->type;
 	B3_ASSERT( typeA == b3_dynamicBody || typeB == b3_dynamicBody );
 
-	// A contact of a crush zone with a static body (see b3ShapeCrush) caps its normal force, which
-	// only the scalar solver of the overflow constraints does. There are few of them: the bodywork
-	// of the cars against the world.
+	// A contact of a crush zone (see b3ShapeCrush) caps its normal force, which only the scalar
+	// solver of the overflow constraints does. There are few of them: the bodywork of the cars
+	// against the world and against each other.
 	const b3Shape* shapeA = b3Array_Get( world->shapes, contact->shapeIdA );
 	const b3Shape* shapeB = b3Array_Get( world->shapes, contact->shapeIdB );
-	bool crush = ( typeA == b3_staticBody || typeB == b3_staticBody ) && ( shapeA->crush.force > 0.0f || shapeB->crush.force > 0.0f );
+	bool crush = shapeA->crush.force > 0.0f || shapeB->crush.force > 0.0f;
 
 #if B3_FORCE_OVERFLOW == 0
 	if ( crush )
