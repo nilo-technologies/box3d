@@ -1001,6 +1001,8 @@ void b3WheeledVehicle_SetTireTemperature( b3WheeledVehicleId wheeledVehicleId, i
 	b3WheeledVehicleWheel* wheel = v->wheels + wheelIndex;
 	wheel->temperature =
 		b3SanitizeFloat( temperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, wheel->def.tire.ambientTemperature );
+	// As the other setters do: a parked car whose grip depends on the temperature must see it
+	b3WakeWheeledVehicle( v );
 }
 
 b3WheeledVehicleWheelDef b3WheeledVehicle_GetWheel( b3WheeledVehicleId wheeledVehicleId, int wheelIndex )
