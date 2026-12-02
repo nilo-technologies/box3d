@@ -60,6 +60,35 @@
 // restitution has its threshold: a wheel that taps its stop over a bump does not bounce the car
 #define B3_BUMP_STOP_BOUNCE_SPEED 1.0f
 
+// The most the spring and the bump stop lean from the strut (degrees), whatever the ground normal.
+// A kerb face or the edge of a step tilts the normal up to 45 degrees, and the suspension then
+// shoved the car sideways at ground level and tripped it; the ground a car stands on is well inside.
+#ifndef B3_SUSPENSION_MAX_TILT
+#define B3_SUSPENSION_MAX_TILT 10.0f
+#endif
+
+// The axis the spring and the bump stop push along: the ground normal, leaned no further than
+// B3_SUSPENSION_MAX_TILT from the strut (up)
+static b3Vec3 b3SuspensionAxis( b3Vec3 normal, b3Vec3 up )
+{
+	float maxTilt = B3_SUSPENSION_MAX_TILT * B3_PI / 180.0f;
+	float cosMax = cosf( maxTilt );
+	float c = b3Dot( normal, up );
+	if ( c >= cosMax )
+	{
+		return normal;
+	}
+
+	b3Vec3 side = b3MulSub( normal, c, up );
+	float length = b3Length( side );
+	if ( length < 1e-6f )
+	{
+		return up;
+	}
+
+	return b3Add( b3MulSV( cosMax, up ), b3MulSV( sinf( maxTilt ) / length, side ) );
+}
+
 // Changing direction with the automatic gearbox, the brake stays on down to this speed (m/s) while
 // the shift is still in progress
 #define B3_DIRECTION_STOP_SPEED 0.1f
@@ -2847,7 +2876,14 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		base->localFrameA.p = b3Body_GetLocalPoint( v->chassisId, wheel->contactPoint );
 		base->localFrameB.p = b3Body_GetLocalPoint( frame->groundBodyId, wheel->contactPoint );
 
-		float cosAngle = frame->cosAngle;
+		// The spring and the bump stop push along the ground normal, leaned no further than
+		// B3_SUSPENSION_MAX_TILT from the strut. On a kerb face or the edge of a step the wheel
+		// cast meets the ground at up to 45 degrees, and along that normal the spring and the bump
+		// stop shoved the bottom of the car sideways at ground level, which tripped it over the
+		// kerb. Flat ground and slopes the car stands on are well inside the limit and keep their
+		// normal, so a chassis that pitches at speed gets no push along the road from its springs.
+		b3Vec3 axis = b3SuspensionAxis( wheel->contactNormal, up );
+		float cosAngle = b3MaxFloat( b3Dot( axis, up ), 0.1f );
 		float springTarget = s->maxLength + s->preload;
 		float stiffness = wheel->stiffness;
 		float springC = ( wheel->suspensionLength - springTarget ) * cosAngle;
@@ -2856,7 +2892,7 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 			springC -= antiRollForce[i] / stiffness;
 		}
 
-		sim->normal = wheel->contactNormal;
+		sim->normal = axis;
 		sim->forward = frame->forward;
 		sim->lateral = frame->lateral;
 		sim->rollOffset = frame->rollOffset;
@@ -2876,7 +2912,7 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 				vc = b3Sub( vc, b3Body_GetWorldPointVelocity( frame->groundBodyId, wheel->contactPoint ) );
 			}
 
-			float closing = -b3Dot( vc, wheel->contactNormal );
+			float closing = -b3Dot( vc, axis );
 			bool engaged = sim->bumpImpulse > 0.0f || sim->bumpC - closing * dt < 0.0f;
 			wheel->bumpApproach = engaged ? b3MaxFloat( wheel->bumpApproach, closing ) : 0.0f;
 			sim->bumpRebound = wheel->bumpApproach > B3_BUMP_STOP_BOUNCE_SPEED ? s->bumpStopRestitution * wheel->bumpApproach : 0.0f;

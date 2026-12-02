@@ -463,23 +463,34 @@ typedef struct b3SurfaceMaterial
 /// @ingroup shape
 B3_API b3SurfaceMaterial b3DefaultSurfaceMaterial( void );
 
-/// A crush zone: a shape that gives way when it hits the world hard, as the bodywork of a car
-/// does against a wall. A contact of the shape with a static body pushes with at most `force`, so
-/// the shape is slowed over a distance and not stopped within one step: the two overlap while it
-/// lasts, by up to `depth`, where the contact is rigid again. The zone can be on either side of
-/// such a contact: on the nose of the car, or on the barrier it hits. With one on each, the
-/// smaller force and the larger rebound speed apply and the depths add up. A contact that needs less than the
+/// A crush zone: a shape that gives way when it hits hard, as the bodywork of a car does against a
+/// wall or another car. A contact of the shape pushes with at most `force`, so the shape is slowed
+/// over a distance and not stopped within one step: the two overlap while it lasts, by up to
+/// `depth`, where the contact is rigid again. The zone can be on either side of such a contact: on
+/// the nose of the car, or on the barrier or the car it hits. With one on each, the smaller force
+/// and the larger rebound speed apply and the depths add up. A contact that needs less than the
 /// force, such as the shape resting on the ground, is solved as any other. Once the approach has
 /// stopped the shape is pushed back out and leaves at up to `reboundSpeed`.
 ///
 /// Stopping from a speed v uses about v * v / ( 2 * force / mass ) of the depth: a 1400 kg car
 /// with a force of 370 kN (27 g) uses 0.36 m from 50 km/h. A faster hit uses all of the depth and
 /// loses the rest of its speed there, at once. The contact has no restitution. All zero, the
-/// default, is a rigid shape.
+/// default, is a rigid shape. Between two dynamic bodies the force slows both, by force / mass
+/// each, so two cars nose to nose close at twice the rate one car stops at a wall. A kinematic
+/// body keeps the motion it is given: the force slows only the dynamic body, as against a static one.
 ///
-/// Contacts with dynamic and kinematic bodies stay rigid: two bodies that overlap deeply have no
-/// dependable contact normal (two cars nose to nose slid under each other and rose 30 cm).
+/// Against a dynamic or kinematic body, the points of the contact push hardest where the faces
+/// close fastest, so the two do not turn against each other across the face, as with a rigid
+/// contact. Pushing alike would put the whole force at the middle of the face, at bumper height,
+/// well above a car's center of mass, and tip the car that is hit. Between hulls, while they are
+/// more than 5 cm into each other the contact keeps the axis it already has: deep in, the axis of
+/// least overlap may no longer be the one the shapes meet on (a car that drove into the side of
+/// another slid under it and rolled it over). That is the axis they met on only if the contact
+/// was found before they were 5 cm in: one first found deeper keeps the axis it was found on.
 /// @warning A shape pushed `depth` into static geometry thinner than that can end up on its far side.
+/// @warning A contact is found only once the shapes are within reach in a step: two bodies moving
+/// toward each other at 60 km/h close 28 cm a step, so a zone shallower than that can be used up
+/// before the contact first pushes.
 /// @ingroup shape
 typedef struct b3ShapeCrush
 {
@@ -601,8 +612,8 @@ typedef struct b3ShapeDef
 	/// flush on the mesh. Must be in [0, B3_SPECULATIVE_DISTANCE).
 	float meshRestOffset;
 
-	/// Crush zone, off by default. See b3ShapeCrush. It works in contacts between a static body and
-	/// a dynamic one, on the shape of either. Ignored for sensors.
+	/// Crush zone, off by default. See b3ShapeCrush. It works in contacts of a dynamic body with a
+	/// static, kinematic or dynamic one, on the shape of either. Ignored for sensors.
 	b3ShapeCrush crush;
 
 	/// Used internally to detect a valid definition. DO NOT SET.
