@@ -161,7 +161,9 @@ typedef struct b3PogoJoint
 // solved every substep. Plain data only: joint sims are memcpy'd between sets.
 typedef struct b3WheeledVehicleWheelJoint
 {
-	// World axes at the contact, fixed for the step. normal points from ground to chassis.
+	// World axes at the contact, fixed for the step. normal is the axis the spring and the bump
+	// stop push along: the ground normal, leaned no further than B3_SUSPENSION_MAX_TILT from the
+	// strut. forward and lateral lie in the ground plane.
 	b3Vec3 normal;
 	b3Vec3 forward;
 	b3Vec3 lateral;
