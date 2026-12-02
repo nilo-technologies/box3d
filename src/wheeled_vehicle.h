@@ -28,6 +28,9 @@ typedef struct b3WheeledVehicleWheel
 	float steerAngle;
 	float stickyTimer;
 
+	// Tire temperature (degrees Celsius)
+	float temperature;
+
 	// Fastest the chassis has closed on the bump stop since the stop engaged (m/s), 0 while it is free
 	float bumpApproach;
 

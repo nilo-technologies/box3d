@@ -154,6 +154,48 @@ typedef struct b3WheeledVehicleTire
 	/// slide value, with no corner at either. The peak and slide values and where they sit do not
 	/// move. The steeper start makes the car answer the steering sooner at small slip angles.
 	float curveRounding;
+
+	/// Grip lost when the tire is far from its best temperature, as a fraction. A cold tire grips
+	/// less, and so does one overheated by sliding, so a car has less grip on its first corners
+	/// and loses some again when it is driven sideways for long. Every friction coefficient is
+	/// scaled by 1 - temperatureGrip * x^2 / (1 + x^2), where x = (temperature -
+	/// optimalTemperature) / temperatureRange. The coefficients themselves hold at
+	/// optimalTemperature. At 0.2 a tire one temperatureRange off grips 10% less, and no tire
+	/// loses more than 20%. 0 is off: grip does not depend on temperature. At most 0.95.
+	float temperatureGrip;
+
+	/// The temperature the tire grips best at (degrees Celsius). Road tires sit around 70 to 90,
+	/// racing slicks around 90 to 110.
+	float optimalTemperature;
+
+	/// How far from optimalTemperature half of temperatureGrip is lost (degrees). A small range is
+	/// a tire that only works in a narrow window. At least 1.
+	float temperatureRange;
+
+	/// The heat it takes to warm the tire by one degree (J per degree). The work the tire does
+	/// heats it: the tire force times the speed the contact patch slides over the ground at, along
+	/// and across the wheel, and the rolling resistance force times the rim speed. Along the wheel
+	/// a tire below its grip counts as slipping in proportion to its force, up to
+	/// longitudinalPeakSlip at its peak force, as a real tire does. Cornering at 1 g and 100 km/h
+	/// on a 1400 kg car is about 15 kW a tire, which warms a tire of 6000 by 2.5 degrees a second
+	/// before cooling. A lower value is a tire that warms up and overheats
+	/// sooner. 0 holds the tire at ambientTemperature. The temperature is tracked whether or not
+	/// temperatureGrip uses it, see b3WheeledVehicleWheelState.
+	float heatCapacity;
+
+	/// The share of its heat above ambientTemperature that the tire loses each second standing
+	/// still (1/s). At 0.003 a hot tire on a parked car takes about 6 minutes to lose two thirds
+	/// of it.
+	float coolingRate;
+
+	/// Added to coolingRate for each m/s the chassis moves at (1/s per m/s): moving air and a
+	/// fresh road under the tire carry heat away faster. At 0.0005 a car at 100 km/h cools its
+	/// tires 5 times as fast as a parked one.
+	float coolingSpeedRate;
+
+	/// The temperature of the air and the road (degrees Celsius): what the tire starts at and
+	/// cools toward
+	float ambientTemperature;
 } b3WheeledVehicleTire;
 
 /// Wheel definition
@@ -670,6 +712,9 @@ typedef struct b3WheeledVehicleWheelState
 	float driveTorque;
 	float brakeTorque;
 
+	/// Tire temperature (degrees Celsius), see b3WheeledVehicleTire::heatCapacity
+	float temperature;
+
 	/// The sticky tire is holding this wheel
 	bool isSticky;
 } b3WheeledVehicleWheelState;
@@ -802,6 +847,11 @@ B3_API b3WorldTransform b3WheeledVehicle_GetWheelTransform( b3WheeledVehicleId w
 /// Writes the state and world transform of every wheel into data, in wheel order, in one call.
 /// Writes at most capacity records and returns the number written, 0 for a negative capacity.
 B3_API int b3WheeledVehicle_GetWheelData( b3WheeledVehicleId wheeledVehicleId, b3WheeledVehicleWheelData* data, int capacity );
+
+/// Set a tire's temperature (degrees Celsius), for tire warmers or a car that joins with warm
+/// tires. A tire starts at its ambientTemperature, and b3WheeledVehicle_Reset returns it there.
+/// Read it back from b3WheeledVehicle_GetWheelState.
+B3_API void b3WheeledVehicle_SetTireTemperature( b3WheeledVehicleId wheeledVehicleId, int wheelIndex, float temperature );
 
 /// Sprung mass carried by a wheel's suspension (kg)
 B3_API float b3WheeledVehicle_GetSprungMass( b3WheeledVehicleId wheeledVehicleId, int wheelIndex );

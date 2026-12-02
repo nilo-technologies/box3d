@@ -45,6 +45,10 @@
 // The slip ratio relaxation settles at no less than this speed (m/s)
 #define B3_RELAXATION_MIN_SPEED 1.0f
 
+// Tire temperatures stay within these (degrees Celsius)
+#define B3_TIRE_MIN_TEMPERATURE -100.0f
+#define B3_TIRE_MAX_TEMPERATURE 1000.0f
+
 #define B3_RPM_TO_RADIANS ( 2.0f * B3_PI / 60.0f )
 
 // The bump stop pushes with at most this multiple of the wheel's static load (sprung weight)
@@ -141,6 +145,13 @@ b3WheeledVehicleWheelDef b3DefaultWheeledVehicleWheelDef( void )
 	def.tire.slideSpeedGrip = 0.0f;
 	def.tire.slideSpeedReference = 3.0f;
 	def.tire.curveRounding = 0.0f;
+	def.tire.temperatureGrip = 0.0f;
+	def.tire.optimalTemperature = 85.0f;
+	def.tire.temperatureRange = 40.0f;
+	def.tire.heatCapacity = 6000.0f;
+	def.tire.coolingRate = 0.003f;
+	def.tire.coolingSpeedRate = 0.0005f;
+	def.tire.ambientTemperature = 20.0f;
 	return def;
 }
 
@@ -336,6 +347,13 @@ static b3WheeledVehicleWheelDef b3SanitizeWheel( b3WheeledVehicleWheelDef w )
 	t->slideSpeedGrip = b3SanitizeFloat( t->slideSpeedGrip, 0.0f, 2.0f, 0.0f );
 	t->slideSpeedReference = b3SanitizeFloat( t->slideSpeedReference, 0.01f, 1000.0f, 3.0f );
 	t->curveRounding = b3SanitizeFloat( t->curveRounding, 0.0f, 1.0f, 0.0f );
+	t->temperatureGrip = b3SanitizeFloat( t->temperatureGrip, 0.0f, 0.95f, 0.0f );
+	t->optimalTemperature = b3SanitizeFloat( t->optimalTemperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, 85.0f );
+	t->temperatureRange = b3SanitizeFloat( t->temperatureRange, 1.0f, 1000.0f, 40.0f );
+	t->heatCapacity = b3SanitizeFloat( t->heatCapacity, 0.0f, 1e9f, 0.0f );
+	t->coolingRate = b3SanitizeFloat( t->coolingRate, 0.0f, 100.0f, 0.0f );
+	t->coolingSpeedRate = b3SanitizeFloat( t->coolingSpeedRate, 0.0f, 100.0f, 0.0f );
+	t->ambientTemperature = b3SanitizeFloat( t->ambientTemperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, 20.0f );
 	return w;
 }
 
@@ -687,6 +705,7 @@ b3WheeledVehicleId b3CreateWheeledVehicle( b3WorldId worldId, const b3WheeledVeh
 		b3WheeledVehicleWheel* wheel = v->wheels + i;
 		wheel->def = b3SanitizeWheel( def->wheels[i] );
 		wheel->suspensionLength = wheel->def.suspension.maxLength;
+		wheel->temperature = wheel->def.tire.ambientTemperature;
 		wheel->groundBodyId = anchorId;
 		wheel->jointId = b3CreateWheeledVehicleWheelJointInternal( world, v->chassisId, anchorId );
 	}
@@ -894,6 +913,7 @@ void b3WheeledVehicle_Reset( b3WheeledVehicleId wheeledVehicleId, b3Pos position
 		wheel->omega = 0.0f;
 		wheel->stickyTimer = 0.0f;
 		wheel->bumpApproach = 0.0f;
+		wheel->temperature = wheel->def.tire.ambientTemperature;
 		b3ClearWheelContact( wheel );
 		if ( b3IsJointIdValidInternal( world, wheel->jointId ) )
 		{
@@ -956,6 +976,22 @@ void b3WheeledVehicle_SetWheel( b3WheeledVehicleId wheeledVehicleId, int wheelIn
 
 	v->wheels[wheelIndex].def = b3SanitizeWheel( wheel );
 	v->massDirty = true;
+	b3WakeWheeledVehicle( v );
+}
+
+void b3WheeledVehicle_SetTireTemperature( b3WheeledVehicleId wheeledVehicleId, int wheelIndex, float temperature )
+{
+	b3WheeledVehicle* v = b3GetWheeledVehicle( wheeledVehicleId );
+	B3_ASSERT( 0 <= wheelIndex && wheelIndex < v->wheelCount );
+	if ( wheelIndex < 0 || v->wheelCount <= wheelIndex )
+	{
+		return;
+	}
+
+	b3WheeledVehicleWheel* wheel = v->wheels + wheelIndex;
+	wheel->temperature =
+		b3SanitizeFloat( temperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, wheel->def.tire.ambientTemperature );
+	// As the other setters do: a parked car whose grip depends on the temperature must see it
 	b3WakeWheeledVehicle( v );
 }
 
@@ -1124,6 +1160,7 @@ static b3WheeledVehicleWheelState b3MakeWheelState( const b3WheeledVehicleWheel*
 	state.steerAngle = wheel->steerAngle;
 	state.driveTorque = wheel->driveTorque;
 	state.brakeTorque = wheel->brakeTorque;
+	state.temperature = wheel->temperature;
 	state.isSticky = wheel->isSticky;
 	return state;
 }
@@ -1301,6 +1338,43 @@ static float b3TireSlideSpeedScale( const b3WheeledVehicleTire* tire, float slid
 	float reference = tire->slideSpeedReference;
 	float r2 = reference * reference;
 	return 1.0f + gain * r2 / ( r2 + slideLong * slideLong + slideLat * slideLat );
+}
+
+// Tire temperature. The work the tire does heats it, power in watts over its heat capacity, and it
+// loses heat in proportion to how far above the ambient temperature it is, faster the faster the
+// car moves. The cooling term is implicit, so it is stable for any rate and time step, and it works
+// on the degrees above ambient, so a tire at ambient that does no work stays there exactly.
+static void b3UpdateTireTemperature( b3WheeledVehicleWheel* wheel, float power, float airSpeed, float dt )
+{
+	const b3WheeledVehicleTire* tire = &wheel->def.tire;
+	if ( tire->heatCapacity <= 0.0f )
+	{
+		wheel->temperature = tire->ambientTemperature;
+		return;
+	}
+
+	float cooling = tire->coolingRate + tire->coolingSpeedRate * airSpeed;
+	float above = wheel->temperature - tire->ambientTemperature + dt * power / tire->heatCapacity;
+	float temperature = tire->ambientTemperature + above / ( 1.0f + dt * cooling );
+	wheel->temperature = b3SanitizeFloat( temperature, B3_TIRE_MIN_TEMPERATURE, B3_TIRE_MAX_TEMPERATURE, tire->ambientTemperature );
+}
+
+// Grip against the tire's temperature: all of it at the optimal temperature, and less the further
+// the tire is from it either way, cold or overheated. The friction coefficients scale by
+// 1 - loss * x^2 / (1 + x^2) with x the distance from the optimum in temperature ranges, so the
+// curve is flat at the optimum, loses half of the loss one range away and never more than the
+// loss. No transcendental functions, for determinism.
+static float b3TireTemperatureScale( const b3WheeledVehicleTire* tire, float temperature )
+{
+	float loss = tire->temperatureGrip;
+	if ( loss <= 0.0f )
+	{
+		return 1.0f;
+	}
+
+	float x = ( temperature - tire->optimalTemperature ) / tire->temperatureRange;
+	float x2 = x * x;
+	return 1.0f - loss * x2 / ( 1.0f + x2 );
 }
 
 // Load sensitivity, linear in the load as in the Magic Formula: the friction coefficients scale by
@@ -1931,6 +2005,12 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 	{
 		if ( hasInput == false && v->massDirty == false )
 		{
+			// The tires of a parked car still cool
+			for ( int i = 0; i < v->wheelCount; ++i )
+			{
+				b3UpdateTireTemperature( v->wheels + i, 0.0f, 0.0f, dt );
+			}
+
 			return;
 		}
 
@@ -2215,6 +2295,8 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 
 	b3Vec3 localCenter = b3Body_GetLocalCenter( v->chassisId );
 	float gravity = b3GravityLength( world );
+	// The speed of the air over the tires, for their cooling
+	float airSpeed = b3Length( b3Body_GetLinearVelocity( v->chassisId ) );
 	for ( int i = 0; i < wheelCount; ++i )
 	{
 		b3WheeledVehicleWheel* wheel = v->wheels + i;
@@ -2239,6 +2321,7 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 			wheel->slipAngle = 0.0f;
 			wheel->stickyTimer = 0.0f;
 			wheel->brakeTorque = brakeTorque;
+			b3UpdateTireTemperature( wheel, 0.0f, airSpeed, dt );
 			continue;
 		}
 
@@ -2283,6 +2366,21 @@ static void b3UpdateWheeledVehicle( b3World* world, b3WheeledVehicle* v, float d
 		// lateral force, the longitudinal peak and the ABS and traction control caps all agree. The
 		// reference is the static load on level ground, so the coefficients hold for a car at rest.
 		float ground = frame->groundScale * b3TireLoadScale( tire, load, wheel->sprungMass * gravity );
+		ground *= b3TireTemperatureScale( tire, wheel->temperature );
+
+		// The work that heats the tire, from the forces of the last step. Across the wheel the
+		// contact patch slides at its own sideways speed. Along it the solver holds the patch still
+		// on the ground until the force reaches the tire's grip, where a real tire slips to make
+		// any force: in proportion to the force, up to its peak slip at its peak force. The heat
+		// counts that slip, or the wheel's own when it spins or locks further. Rolling resistance
+		// works at the rim speed.
+		float peakForce = ground * tire->longitudinalPeakFriction * load;
+		float forceShare = peakForce > 0.0f ? b3MinFloat( b3AbsFloat( wheel->longitudinalForce ) / peakForce, 1.0f ) : 0.0f;
+		float slideLong = b3MaxFloat( b3AbsFloat( slipSpeed ), forceShare * tire->longitudinalPeakSlip * b3AbsFloat( vLong ) );
+		float slidingPower = b3AbsFloat( wheel->longitudinalForce ) * slideLong + b3AbsFloat( wheel->lateralForce * vLat );
+		float rollingPower = tire->rollingResistance * load * b3AbsFloat( wheel->omega * def->radius );
+		b3UpdateTireTemperature( wheel, slidingPower + rollingPower, airSpeed, dt );
+
 		ground *= gripBoost;
 		// The patch slides at the rim speed less the forward speed along the wheel, and at the
 		// contact's own sideways speed across it
