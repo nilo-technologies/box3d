@@ -612,8 +612,8 @@ typedef struct b3ShapeDef
 	/// flush on the mesh. Must be in [0, B3_SPECULATIVE_DISTANCE).
 	float meshRestOffset;
 
-	/// Crush zone, off by default. See b3ShapeCrush. It works in contacts between a static body and
-	/// a dynamic one, on the shape of either. Ignored for sensors.
+	/// Crush zone, off by default. See b3ShapeCrush. It works in contacts of a dynamic body with a
+	/// static, kinematic or dynamic one, on the shape of either. Ignored for sensors.
 	b3ShapeCrush crush;
 
 	/// Used internally to detect a valid definition. DO NOT SET.
