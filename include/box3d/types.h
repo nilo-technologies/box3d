@@ -475,16 +475,18 @@ B3_API b3SurfaceMaterial b3DefaultSurfaceMaterial( void );
 /// Stopping from a speed v uses about v * v / ( 2 * force / mass ) of the depth: a 1400 kg car
 /// with a force of 370 kN (27 g) uses 0.36 m from 50 km/h. A faster hit uses all of the depth and
 /// loses the rest of its speed there, at once. The contact has no restitution. All zero, the
-/// default, is a rigid shape. Between two moving bodies the force slows both, by force / mass
-/// each, so two cars nose to nose close at twice the rate one car stops at a wall.
+/// default, is a rigid shape. Between two dynamic bodies the force slows both, by force / mass
+/// each, so two cars nose to nose close at twice the rate one car stops at a wall. A kinematic
+/// body keeps the motion it is given: the force slows only the dynamic body, as against a static one.
 ///
 /// Against a dynamic or kinematic body, the points of the contact push hardest where the faces
 /// close fastest, so the two do not turn against each other across the face, as with a rigid
 /// contact. Pushing alike would put the whole force at the middle of the face, at bumper height,
-/// well above a car's center of mass, and tip the car that is hit. Between hulls, once they are
-/// more than 5 cm into each other the contact keeps the axis they met on: deep in, the axis of
+/// well above a car's center of mass, and tip the car that is hit. Between hulls, while they are
+/// more than 5 cm into each other the contact keeps the axis it already has: deep in, the axis of
 /// least overlap may no longer be the one the shapes meet on (a car that drove into the side of
-/// another slid under it and rolled it over).
+/// another slid under it and rolled it over). That is the axis they met on only if the contact
+/// was found before they were 5 cm in: one first found deeper keeps the axis it was found on.
 /// @warning A shape pushed `depth` into static geometry thinner than that can end up on its far side.
 /// @warning A contact is found only once the shapes are within reach in a step: two bodies moving
 /// toward each other at 60 km/h close 28 cm a step, so a zone shallower than that can be used up

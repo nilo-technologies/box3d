@@ -1199,6 +1199,13 @@ void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
 			continue;
 		}
 
+		// A crush zone has no restitution, and propagating the approach would stop it rigidly, past
+		// the zone's force (see b3ShapeCrush)
+		if ( contactConstraint->crushImpulse > 0.0f )
+		{
+			continue;
+		}
+
 		int manifoldCount = contactConstraint->manifoldCount;
 
 		int indexA = contactConstraint->indexA;

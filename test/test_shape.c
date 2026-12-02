@@ -1210,12 +1210,34 @@ typedef struct CrushResult
 
 // A 1000 kg cube thrown at 10 m/s at a block whose face is the plane x = 0: a static wall, or a
 // dynamic block 64 times as heavy. The zone is on the cube, or on the block with onTarget. With
-// useSetter it is set on the shape once it exists.
-static CrushResult ThrowCube( b3ShapeCrush crush, bool staticTarget, bool onTarget, bool useSetter )
+// useSetter it is set on the shape once it exists. With propagate the world propagates restitution,
+// and a bouncy sphere rests on a block of its own far away: the restitution stage runs only while
+// some contact has restitution.
+static CrushResult ThrowCube( b3ShapeCrush crush, bool staticTarget, bool onTarget, bool useSetter, bool propagate )
 {
 	b3WorldDef worldDef = b3DefaultWorldDef();
 	worldDef.gravity = b3Vec3_zero;
 	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3World_EnableRestitutionPropagation( worldId, propagate );
+	if ( propagate )
+	{
+		b3BodyDef padDef = b3DefaultBodyDef();
+		padDef.position = (b3Pos){ 0.0f, 50.0f, 0.0f };
+		b3BodyId padId = b3CreateBody( worldId, &padDef );
+		b3BoxHull pad = b3MakeBoxHull( 1.0f, 1.0f, 1.0f );
+		b3ShapeDef padShapeDef = b3DefaultShapeDef();
+		padShapeDef.baseMaterial.restitution = 0.5f;
+		b3CreateHullShape( padId, &padShapeDef, &pad.base );
+
+		b3BodyDef ballDef = b3DefaultBodyDef();
+		ballDef.type = b3_dynamicBody;
+		ballDef.position = (b3Pos){ 0.0f, 51.49f, 0.0f };
+		b3BodyId ballId = b3CreateBody( worldId, &ballDef );
+		b3ShapeDef ballShapeDef = b3DefaultShapeDef();
+		ballShapeDef.baseMaterial.restitution = 0.5f;
+		b3Sphere ball = { b3Vec3_zero, 0.5f };
+		b3CreateSphereShape( ballId, &ballShapeDef, &ball );
+	}
 
 	b3BodyDef targetDef = b3DefaultBodyDef();
 	targetDef.type = staticTarget ? b3_staticBody : b3_dynamicBody;
@@ -1343,8 +1365,8 @@ static int ShapeCrushTest( void )
 	// 200 m/s^2 on the 1000 kg cube: 10 m/s takes 0.05 s (3 steps) and 0.25 m
 	const b3ShapeCrush zone = { 1000.0f * 200.0f, 0.3f, 1.0f };
 
-	CrushResult rigid = ThrowCube( none, true, false, false );
-	CrushResult soft = ThrowCube( zone, true, false, false );
+	CrushResult rigid = ThrowCube( none, true, false, false, false );
+	CrushResult soft = ThrowCube( zone, true, false, false, false );
 	printf( "crush: rigid %d steps %.3f m, zone %d steps %.3f m, %.2f m/s a step, back at %.2f m/s\n", rigid.stopSteps,
 			rigid.deepest, soft.stopSteps, soft.deepest, soft.hardest, soft.after );
 	ENSURE( rigid.stopSteps <= 1 && rigid.deepest < 0.03f );
@@ -1356,22 +1378,27 @@ static int ShapeCrushTest( void )
 	// A zone too shallow for the hit is used up, and no more
 	b3ShapeCrush shallowZone = zone;
 	shallowZone.depth = 0.1f;
-	CrushResult shallow = ThrowCube( shallowZone, true, false, false );
+	CrushResult shallow = ThrowCube( shallowZone, true, false, false, false );
 	ENSURE( 0.08f < shallow.deepest && shallow.deepest < 0.115f );
 
 	// Set on the shape once it exists, the zone does what it does from the definition. On the wall
 	// and not on the cube, it slows the cube the same.
-	CrushResult set = ThrowCube( zone, true, false, true );
+	// With restitution propagated, the zone still gives way: propagation would stop it rigidly
+	CrushResult propagated = ThrowCube( zone, true, false, false, true );
+	ENSURE( propagated.stopSteps == soft.stopSteps );
+	ENSURE( propagated.hardest < 1.3f * 200.0f * timeStep );
+
+	CrushResult set = ThrowCube( zone, true, false, true, false );
 	ENSURE( set.stopSteps == soft.stopSteps );
 	ENSURE_SMALL( set.deepest - soft.deepest, 1.0e-3f );
-	CrushResult barrier = ThrowCube( zone, true, true, false );
+	CrushResult barrier = ThrowCube( zone, true, true, false, false );
 	ENSURE( barrier.stopSteps == soft.stopSteps );
 	ENSURE_SMALL( barrier.deepest - soft.deepest, 1.0e-3f );
 
 	// Against a dynamic body the zone gives way the same: the block, 64 times as heavy, slows the
 	// cube about as the wall does, where a rigid contact takes the whole exchange in one step
-	CrushResult pair = ThrowCube( zone, false, false, false );
-	CrushResult rigidPair = ThrowCube( none, false, false, false );
+	CrushResult pair = ThrowCube( zone, false, false, false, false );
+	CrushResult rigidPair = ThrowCube( none, false, false, false, false );
 	printf( "crush pair: rigid %d steps %.2f m/s a step, zone %d steps %.2f m/s a step, back at %.2f m/s\n",
 			rigidPair.stopSteps, rigidPair.hardest, pair.stopSteps, pair.hardest, pair.after );
 	ENSURE( rigidPair.stopSteps <= 1 && rigidPair.hardest > 5.0f );
