@@ -1426,6 +1426,35 @@ static int FlatPiecesBecomeHulls( void )
 	return 0;
 }
 
+// Two sheets 3 micrometers apart, from a model whose merge never returned: a hull of nearly
+// coplanar points left a face ring open, and the walk around it had no end.
+static int MergeNearlyCoplanarSheetsTest( void )
+{
+	const b3Vec3 vertices[] = {
+		{ 0.0f, 0.215000004f, -0.00500000035f },
+		{ -0.0735343322f, 0.202033907f, -0.00500000035f },
+		{ 0.0f, -3.330669e-18f, -0.00500000035f },
+		{ 0.0f, 0.0f, -0.00500277756f },
+		{ 0.173301309f, -0.10005556f, -0.00500277756f },
+		{ 0.128628939f, -0.153293997f, -0.00500277756f },
+		{ 0.197070971f, -0.0347489305f, -0.00500277756f },
+	};
+	const int32_t indices[] = { 0, 1, 2, 3, 4, 5, 3, 3, 4, 3, 6, 4 };
+
+	b3ConvexMergeDef def = b3DefaultConvexMergeDef();
+	def.meshVertices = vertices;
+	def.meshVertexCount = ARRAY_COUNT( vertices );
+	def.meshIndices = indices;
+	def.meshTriangleCount = ARRAY_COUNT( indices ) / 3;
+	def.maxHullCount = 16;
+
+	b3ConvexMergeResult* result = b3MergeConvexPieces( &def );
+	ENSURE( result != NULL );
+	ENSURE( result->pieceCount >= 1 );
+	b3DestroyConvexMergeResult( result );
+	return 0;
+}
+
 int ConvexMergeTest( void )
 {
 	RUN_SUBTEST( MergeKeepsDoorwayOpen );
@@ -1455,6 +1484,7 @@ int ConvexMergeTest( void )
 	RUN_SUBTEST( SweepStepReturnsThatStep );
 	RUN_SUBTEST( SameHullsWhateverWindingAndUnusedBudget );
 	RUN_SUBTEST( FlatPiecesBecomeHulls );
+	RUN_SUBTEST( MergeNearlyCoplanarSheetsTest );
 
 	return 0;
 }
