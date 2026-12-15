@@ -949,6 +949,12 @@ static void b3HullBuilder_ConnectEdges( b3HullBuilder* b, b3QHHalfEdge* prev, b3
 			twin = deadEdge2->twin;
 			B3_ASSERT( twin->face->mark != B3_MARK_DELETE );
 
+			if ( twin->face == prev->face )
+			{
+				b->failed = true;
+				return;
+			}
+
 			b3QHFace* opposingFace = prev->twin->face;
 			opposingFace->mark = B3_MARK_DELETE;
 			B3_ASSERT( b->mergedFacesCount < b->mergedFacesCapacity );
@@ -1107,6 +1113,12 @@ static void b3HullBuilder_ConnectFaces( b3HullBuilder* b, b3QHHalfEdge* edge )
 
 	b3HullBuilder_DestroyEdges( b, edgePrev->next, edgeNext );
 	b3HullBuilder_DestroyEdges( b, twinPrev->next, twinNext );
+
+	if ( twinNext == twinPrev && edgePrev->twin->face == twinNext->twin->face )
+	{
+		b->failed = true;
+		return;
+	}
 
 	b3HullBuilder_ConnectEdges( b, edgePrev, twinNext );
 	if ( b->failed )
