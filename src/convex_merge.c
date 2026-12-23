@@ -1429,28 +1429,102 @@ static void b3LinkNodes( b3MergeContext* ctx, int i, int j )
 }
 
 // Beyond 2^24 pairs the queue grows to 2^25 candidates. At 32 bytes each, the new and old
-// arrays plus two 16-byte links per pair alone exceed 2 GiB during the grow. Count distinct
-// overlaps before allocating links: an open edge asks from either side, a hull from the lower
-// index only. Count only one direction even where rounding makes the inflated tests asymmetric.
-#define B3_MERGE_OVERLAP_LIMIT ( 1 << 24 )
+// arrays plus two 16-byte links per pair alone exceed 2 GiB during the grow.
+#define B3_MERGE_PAIR_LIMIT ( 1 << 24 )
 
 typedef struct b3OverlapCount
 {
+	const b3DynamicTree* tree;
 	const bool* asking;
+	float margin;
+	b3AABB bounds;
 	int index;
 	int count;
 } b3OverlapCount;
 
 static bool b3CountOverlap( int proxyId, uint64_t userData, void* context )
 {
-	B3_UNUSED( proxyId );
 	b3OverlapCount* query = context;
+	int i = query->index;
 	int j = (int)userData;
-	if ( j > query->index || ( query->asking != NULL && query->asking[j] == false ) )
+	if ( j == i )
 	{
-		query->count += 1;
+		return true;
 	}
-	return query->count <= B3_MERGE_OVERLAP_LIMIT;
+
+	// Hulls link only from the lower index. For two open triangles the lower index has
+	// already asked, but rounding can make only the higher index's inflated box reach.
+	if ( j < i )
+	{
+		if ( query->asking == NULL )
+		{
+			return true;
+		}
+		b3AABB other = b3DynamicTree_GetAABB( query->tree, proxyId );
+		if ( query->asking[j] && b3AABB_Overlaps( b3AABB_Inflate( other, query->margin ), query->bounds ) )
+		{
+			return true;
+		}
+	}
+
+	query->count += 1;
+	return query->count <= B3_MERGE_PAIR_LIMIT;
+}
+
+// Count the union of the existing graph and the contacts the full traversal would add.
+// Stop as soon as it cannot fit. No additional storage per pair or per node.
+static bool b3NeedsSparseLinks( const b3MergeContext* ctx, const b3DynamicTree* tree, const bool* asking, float margin )
+{
+	if ( (int64_t)ctx->aliveCount * ( ctx->aliveCount - 1 ) / 2 <= B3_MERGE_PAIR_LIMIT )
+	{
+		return false;
+	}
+
+	b3OverlapCount query = { .tree = tree, .asking = asking, .margin = margin };
+	for ( int i = 0; i < ctx->nodeCount; ++i )
+	{
+		const b3MergeNode* node = ctx->nodes + i;
+		if ( node->alive == false )
+		{
+			continue;
+		}
+
+		query.index = i;
+		query.bounds = b3GetNodeBounds( node );
+		b3AABB box = b3AABB_Inflate( query.bounds, margin );
+		bool asks = asking == NULL || asking[i];
+		if ( asks )
+		{
+			b3DynamicTree_Query( tree, box, B3_DEFAULT_MASK_BITS, false, b3CountOverlap, &query );
+			if ( query.count > B3_MERGE_PAIR_LIMIT )
+			{
+				return true;
+			}
+		}
+
+		// A welded edge between closed triangles or a retained link after solidification
+		// can be absent from both queries. Count it once, only if neither will find it.
+		for ( int k = 0; k < node->linkCount; ++k )
+		{
+			int j = node->links[k].node;
+			if ( j <= i )
+			{
+				continue;
+			}
+			b3AABB other = b3GetNodeBounds( ctx->nodes + j );
+			if ( ( asks && b3AABB_Overlaps( box, other ) ) ||
+				 ( asking != NULL && asking[j] && b3AABB_Overlaps( b3AABB_Inflate( other, margin ), query.bounds ) ) )
+			{
+				continue;
+			}
+			query.count += 1;
+			if ( query.count > B3_MERGE_PAIR_LIMIT )
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 // Keep the nearest boxes first, breaking ties by node index. Each node gets a say, so the
@@ -1520,7 +1594,7 @@ static bool b3MergeNeighborCallback( int proxyId, uint64_t userData, void* conte
 }
 
 // Link the given live nodes to every live node whose box comes within the margin of theirs
-static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margin, bool higherOnly )
+static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margin )
 {
 	b3DynamicTree tree = b3DynamicTree_Create( b3MaxInt( ctx->aliveCount, 1 ) );
 	for ( int i = 0; i < ctx->nodeCount; ++i )
@@ -1536,25 +1610,10 @@ static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margi
 
 	// Do not change a graph that fits. Only box contacts are optional: keep every shared
 	// mesh edge, every piece and the same concavity and hull budget tests.
-	b3OverlapCount overlaps = { asking, 0, 0 };
-	if ( (int64_t)ctx->aliveCount * ( ctx->aliveCount - 1 ) / 2 > B3_MERGE_OVERLAP_LIMIT )
-	{
-		for ( int i = 0; i < ctx->nodeCount && overlaps.count <= B3_MERGE_OVERLAP_LIMIT; ++i )
-		{
-			if ( ctx->nodes[i].alive && ( asking == NULL || asking[i] ) )
-			{
-				overlaps.index = i;
-				b3AABB box = b3AABB_Inflate( b3GetNodeBounds( ctx->nodes + i ), margin );
-				b3DynamicTree_Query( &tree, box, B3_DEFAULT_MASK_BITS, false, b3CountOverlap,
-									 &overlaps );
-			}
-		}
-	}
-
 	b3MergeNeighborQuery query = { 0 };
 	query.ctx = ctx;
-	query.higherOnly = higherOnly;
-	query.sparse = overlaps.count > B3_MERGE_OVERLAP_LIMIT;
+	query.higherOnly = asking == NULL;
+	query.sparse = b3NeedsSparseLinks( ctx, &tree, asking, margin );
 	for ( int i = 0; i < ctx->nodeCount; ++i )
 	{
 		if ( ctx->nodes[i].alive == false || ( asking != NULL && asking[i] == false ) )
@@ -1854,7 +1913,7 @@ static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* de
 
 	if ( anyOpen )
 	{
-		b3LinkTouching( ctx, open, ctx->tolerance, false );
+		b3LinkTouching( ctx, open, ctx->tolerance );
 	}
 
 	b3Free( open, (size_t)b3MaxInt( ctx->nodeCount, 1 ) * sizeof( bool ) );
@@ -1928,7 +1987,7 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 
 	// Pieces are neighbors when their boxes come within a margin of each other. A pair that only
 	// looks close costs one hull build and is then judged like any other.
-	b3LinkTouching( ctx, NULL, 0.01f * diagonal, true );
+	b3LinkTouching( ctx, NULL, 0.01f * diagonal );
 	return true;
 }
 
@@ -2033,7 +2092,7 @@ static void b3SolidifyFlatNodes( b3MergeContext* ctx )
 		node->version += 1;
 	}
 
-	b3LinkTouching( ctx, NULL, ctx->tolerance, true );
+	b3LinkTouching( ctx, NULL, ctx->tolerance );
 	b3QueueLinks( ctx, NULL );
 }
 
