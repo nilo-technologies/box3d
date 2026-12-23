@@ -1455,6 +1455,49 @@ static int MergeNearlyCoplanarSheetsTest( void )
 	return 0;
 }
 
+// More than 2^24 pairs of overlapping boxes. All the pieces fit in one post of the wall.
+// The merge must keep both ends of the post, not just the first pieces encountered.
+static int MergeDenseOverlaps( void )
+{
+	WallMesh wall;
+	WallPieces pieces;
+	MakeWall( &wall, false );
+	MakePieces( &pieces );
+	enum { count = 5800 };
+	static b3Vec3 points[8 * count];
+	static int32_t offsets[count + 1];
+	for ( int i = 0; i < count; ++i )
+	{
+		offsets[i] = i * 8;
+		for ( int j = 0; j < 8; ++j )
+		{
+			b3Vec3 p = pieces.points[j];
+			p.y = 0.5f * p.y + 0.75f * i / ( count - 1 );
+			points[i * 8 + j] = p;
+		}
+	}
+	offsets[count] = 8 * count;
+
+	b3ConvexMergeDef def = MakeSweepDef( &wall, &pieces );
+	def.pieceCount = count;
+	def.piecePoints = points;
+	def.pieceOffsets = offsets;
+	def.maxHullCount = 1;
+	b3ConvexMergeResult* result = b3MergeConvexPieces( &def );
+	ENSURE( result != NULL );
+	ENSURE( result->pieceCount == 1 );
+	float lower = 1.5f, upper = 0.0f;
+	for ( int i = 0; i < result->offsets[1]; ++i )
+	{
+		lower = b3MinFloat( lower, result->points[i].y );
+		upper = b3MaxFloat( upper, result->points[i].y );
+	}
+	ENSURE_SMALL( lower, 0.001f );
+	ENSURE_SMALL( upper - 1.5f, 0.001f );
+	b3DestroyConvexMergeResult( result );
+	return 0;
+}
+
 int ConvexMergeTest( void )
 {
 	RUN_SUBTEST( MergeKeepsDoorwayOpen );
@@ -1485,6 +1528,7 @@ int ConvexMergeTest( void )
 	RUN_SUBTEST( SameHullsWhateverWindingAndUnusedBudget );
 	RUN_SUBTEST( FlatPiecesBecomeHulls );
 	RUN_SUBTEST( MergeNearlyCoplanarSheetsTest );
+	RUN_SUBTEST( MergeDenseOverlaps );
 
 	return 0;
 }
