@@ -57,9 +57,8 @@
 // a hull of triangles has 3V - 6 of them, so a hull of this many vertices always fits.
 #define B3_MERGE_MAX_HULL_VERTICES 44
 
-// With a hull budget to meet past the limit, each hull is linked to this many of the hulls nearest
-// to it
-#define B3_MERGE_BUDGET_NEIGHBORS 4
+// Neighbors sought per node for bridges across gaps and for dense box contacts.
+#define B3_MERGE_NEIGHBORS 4
 
 // The queue is cleared of stale entries instead of growing past this size
 #define B3_MERGE_COMPACT_MIN 4096
@@ -1429,13 +1428,74 @@ static void b3LinkNodes( b3MergeContext* ctx, int i, int j )
 	b3SetLink( ctx->nodes + j, i, concavity, 0.0f, false );
 }
 
-// A neighbor search: the node asking, the context its links go into, and whether only higher
-// nodes are linked, so each pair is linked once
+// Beyond 2^24 pairs the queue grows to 2^25 candidates. At 32 bytes each, the new and old
+// arrays plus two 16-byte links per pair alone exceed 2 GiB during the grow. Count distinct
+// overlaps before allocating links: an open edge asks from either side, a hull from the lower
+// index only. Count only one direction even where rounding makes the inflated tests asymmetric.
+#define B3_MERGE_OVERLAP_LIMIT ( 1 << 24 )
+
+typedef struct b3OverlapCount
+{
+	const bool* asking;
+	int index;
+	int count;
+} b3OverlapCount;
+
+static bool b3CountOverlap( int proxyId, uint64_t userData, void* context )
+{
+	B3_UNUSED( proxyId );
+	b3OverlapCount* query = context;
+	int j = (int)userData;
+	if ( j > query->index || ( query->asking != NULL && query->asking[j] == false ) )
+	{
+		query->count += 1;
+	}
+	return query->count <= B3_MERGE_OVERLAP_LIMIT;
+}
+
+// Keep the nearest boxes first, breaking ties by node index. Each node gets a say, so the
+// sparse graph needs at most this many new undirected links per node on average.
+
+typedef struct b3NearestBoxes
+{
+	int nodes[B3_MERGE_NEIGHBORS];
+	float distances[B3_MERGE_NEIGHBORS];
+	int count;
+} b3NearestBoxes;
+
+static void b3ConsiderBox( b3NearestBoxes* boxes, int index, float distance )
+{
+	int slot = boxes->count;
+	while ( slot > 0 )
+	{
+		float previous = boxes->distances[slot - 1];
+		if ( previous < distance || ( previous == distance && boxes->nodes[slot - 1] < index ) )
+		{
+			break;
+		}
+		if ( slot < B3_MERGE_NEIGHBORS )
+		{
+			boxes->nodes[slot] = boxes->nodes[slot - 1];
+			boxes->distances[slot] = previous;
+		}
+		slot -= 1;
+	}
+	if ( slot < B3_MERGE_NEIGHBORS )
+	{
+		boxes->nodes[slot] = index;
+		boxes->distances[slot] = distance;
+		boxes->count = b3MinInt( boxes->count + 1, B3_MERGE_NEIGHBORS );
+	}
+}
+
 typedef struct b3MergeNeighborQuery
 {
 	b3MergeContext* ctx;
 	int index;
 	bool higherOnly;
+	bool sparse;
+	b3Vec3 center;
+	b3NearestBoxes nearest;
 } b3MergeNeighborQuery;
 
 // Link a node to a neighbor the tree found
@@ -1446,7 +1506,12 @@ static bool b3MergeNeighborCallback( int proxyId, uint64_t userData, void* conte
 	b3MergeNeighborQuery* query = context;
 	int i = query->index;
 	int j = (int)userData;
-	if ( query->higherOnly ? j > i : j != i )
+	if ( query->sparse && i != j )
+	{
+		b3Vec3 center = b3AABB_Center( b3GetNodeBounds( query->ctx->nodes + j ) );
+		b3ConsiderBox( &query->nearest, j, b3DistanceSquared( query->center, center ) );
+	}
+	else if ( query->higherOnly ? j > i : j != i )
 	{
 		b3LinkNodes( query->ctx, i, j );
 	}
@@ -1469,7 +1534,27 @@ static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margi
 
 	b3DynamicTree_Rebuild( &tree, true );
 
-	b3MergeNeighborQuery query = { ctx, 0, higherOnly };
+	// Do not change a graph that fits. Only box contacts are optional: keep every shared
+	// mesh edge, every piece and the same concavity and hull budget tests.
+	b3OverlapCount overlaps = { asking, 0, 0 };
+	if ( (int64_t)ctx->aliveCount * ( ctx->aliveCount - 1 ) / 2 > B3_MERGE_OVERLAP_LIMIT )
+	{
+		for ( int i = 0; i < ctx->nodeCount && overlaps.count <= B3_MERGE_OVERLAP_LIMIT; ++i )
+		{
+			if ( ctx->nodes[i].alive && ( asking == NULL || asking[i] ) )
+			{
+				overlaps.index = i;
+				b3AABB box = b3AABB_Inflate( b3GetNodeBounds( ctx->nodes + i ), margin );
+				b3DynamicTree_Query( &tree, box, B3_DEFAULT_MASK_BITS, false, b3CountOverlap,
+									 &overlaps );
+			}
+		}
+	}
+
+	b3MergeNeighborQuery query = { 0 };
+	query.ctx = ctx;
+	query.higherOnly = higherOnly;
+	query.sparse = overlaps.count > B3_MERGE_OVERLAP_LIMIT;
 	for ( int i = 0; i < ctx->nodeCount; ++i )
 	{
 		if ( ctx->nodes[i].alive == false || ( asking != NULL && asking[i] == false ) )
@@ -1478,9 +1563,15 @@ static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margi
 		}
 
 		query.index = i;
-		b3AABB box = b3AABB_Inflate( b3GetNodeBounds( ctx->nodes + i ), margin );
-		b3DynamicTree_Query( &tree, box, B3_DEFAULT_MASK_BITS, false, b3MergeNeighborCallback,
-							 &query );
+		b3AABB bounds = b3GetNodeBounds( ctx->nodes + i );
+		query.center = b3AABB_Center( bounds );
+		query.nearest.count = 0;
+		b3DynamicTree_Query( &tree, b3AABB_Inflate( bounds, margin ), B3_DEFAULT_MASK_BITS, false,
+							 b3MergeNeighborCallback, &query );
+		for ( int j = 0; j < query.nearest.count; ++j )
+		{
+			b3LinkNodes( ctx, i, query.nearest.nodes[j] );
+		}
 	}
 
 	b3DynamicTree_Destroy( &tree );
@@ -1968,45 +2059,39 @@ static bool b3LinkNearest( b3MergeContext* ctx )
 		}
 	}
 
+	// Mark the current neighbors once per row rather than searching the adjacency list
+	// for every possible bridge. The alive array is in index order, including for ties.
+	int* linked = b3AllocZero( (size_t)ctx->nodeCount * sizeof( int ) );
 	bool added = false;
 	for ( int a = 0; a < count; ++a )
 	{
 		int i = alive[a];
 		b3AABB box = b3GetNodeBounds( ctx->nodes + i );
-		int nearest[B3_MERGE_BUDGET_NEIGHBORS];
-		float distances[B3_MERGE_BUDGET_NEIGHBORS];
-		int found = 0;
+		const b3MergeNode* node = ctx->nodes + i;
+		for ( int k = 0; k < node->linkCount; ++k )
+		{
+			linked[node->links[k].node] = i + 1;
+		}
+		b3NearestBoxes nearest = { 0 };
 		for ( int b = 0; b < count; ++b )
 		{
 			int j = alive[b];
-			if ( j == i || b3FindLink( ctx->nodes + i, j ) != NULL )
+			if ( j == i || linked[j] == i + 1 )
 			{
 				continue;
 			}
 
 			float distance = b3BoxDistanceSquared( box, b3GetNodeBounds( ctx->nodes + j ) );
-			int slot = found < B3_MERGE_BUDGET_NEIGHBORS ? found++ : B3_MERGE_BUDGET_NEIGHBORS;
-			while ( slot > 0 && distances[slot - 1] > distance )
+			b3ConsiderBox( &nearest, j, distance );
+			if ( nearest.count == B3_MERGE_NEIGHBORS && nearest.distances[nearest.count - 1] == 0.0f )
 			{
-				if ( slot < B3_MERGE_BUDGET_NEIGHBORS )
-				{
-					nearest[slot] = nearest[slot - 1];
-					distances[slot] = distances[slot - 1];
-				}
-
-				slot -= 1;
-			}
-
-			if ( slot < B3_MERGE_BUDGET_NEIGHBORS )
-			{
-				nearest[slot] = j;
-				distances[slot] = distance;
+				break;
 			}
 		}
 
-		for ( int k = 0; k < found; ++k )
+		for ( int k = 0; k < nearest.count; ++k )
 		{
-			int j = nearest[k];
+			int j = nearest.nodes[k];
 			if ( b3FindLink( ctx->nodes + i, j ) == NULL )
 			{
 				float concavity = b3MaxFloat( ctx->nodes[i].concavity, ctx->nodes[j].concavity );
@@ -2018,6 +2103,7 @@ static bool b3LinkNearest( b3MergeContext* ctx )
 		}
 	}
 
+	b3Free( linked, (size_t)ctx->nodeCount * sizeof( int ) );
 	b3Free( alive, (size_t)b3MaxInt( ctx->aliveCount, 1 ) * sizeof( int ) );
 	return added;
 }
