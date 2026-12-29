@@ -190,6 +190,8 @@ typedef struct b3MergeContext
 	int nodeCount;
 	int nodeCapacity;
 	int aliveCount;
+	// A dense seed graph must not be rebuilt by the optional box queries.
+	bool denseSeeds;
 
 	b3MergeCandidate* heap;
 	int heapCount;
@@ -829,6 +831,31 @@ static void b3CompactQueue( b3MergeContext* ctx )
 	}
 }
 
+// Growing beyond 2^24 candidates would require 1 GiB for the queue alone, alongside
+// the old queue, the two links per pair and the mesh in a 2 GiB Wasm memory.
+#define B3_MERGE_PAIR_LIMIT ( 1 << 24 )
+
+static void b3GrowQueue( b3MergeContext* ctx, int capacity )
+{
+	size_t bytes = (size_t)capacity * sizeof( b3MergeCandidate );
+#ifdef __EMSCRIPTEN__
+	const char* stage = b3_allocStage;
+	B3_ALLOC_STAGE( "candidate_queue" );
+	b3_allocQueueCapacity = ctx->heapCapacity;
+	if ( capacity > B3_MERGE_PAIR_LIMIT )
+	{
+		b3ReportAllocationFailure( bytes, true );
+	}
+#endif
+	ctx->heap = b3GrowAlloc( ctx->heap, (int)( (size_t)ctx->heapCapacity * sizeof( b3MergeCandidate ) ),
+							 (int)bytes );
+	ctx->heapCapacity = capacity;
+#ifdef __EMSCRIPTEN__
+	b3_allocQueueCapacity = 0;
+	B3_ALLOC_STAGE( stage );
+#endif
+}
+
 static void b3PushCandidate( b3MergeContext* ctx, b3MergeCandidate candidate )
 {
 	// Every merge queues its node's links afresh and leaves the old entries behind. Clear them out
@@ -840,11 +867,7 @@ static void b3PushCandidate( b3MergeContext* ctx, b3MergeCandidate candidate )
 
 	if ( ctx->heapCount == ctx->heapCapacity )
 	{
-		int capacity = ctx->heapCapacity < 64 ? 64 : 2 * ctx->heapCapacity;
-		ctx->heap =
-			b3GrowAlloc( ctx->heap, (int)( (size_t)ctx->heapCapacity * sizeof( b3MergeCandidate ) ),
-						 (int)( (size_t)capacity * sizeof( b3MergeCandidate ) ) );
-		ctx->heapCapacity = capacity;
+		b3GrowQueue( ctx, ctx->heapCapacity < 64 ? 64 : 2 * ctx->heapCapacity );
 	}
 
 	int index = ctx->heapCount++;
@@ -1300,6 +1323,9 @@ static void b3MergeNodes( b3MergeContext* ctx, const b3MergeCandidate* candidate
 		b3SetLink( nodeA, link.node, link.concavity, link.growth, link.bridge );
 	}
 
+	b3Free( nodeB->links, (size_t)nodeB->linkCapacity * sizeof( b3MergeLink ) );
+	nodeB->links = NULL;
+	nodeB->linkCapacity = 0;
 	nodeB->linkCount = 0;
 
 	for ( int i = 0; i < nodeA->linkCount; ++i )
@@ -1427,10 +1453,6 @@ static void b3LinkNodes( b3MergeContext* ctx, int i, int j )
 	b3SetLink( ctx->nodes + i, j, concavity, 0.0f, false );
 	b3SetLink( ctx->nodes + j, i, concavity, 0.0f, false );
 }
-
-// Beyond 2^24 pairs the queue grows to 2^25 candidates. At 32 bytes each, the new and old
-// arrays plus two 16-byte links per pair alone exceed 2 GiB during the grow.
-#define B3_MERGE_PAIR_LIMIT ( 1 << 24 )
 
 typedef struct b3OverlapCount
 {
@@ -1596,6 +1618,7 @@ static bool b3MergeNeighborCallback( int proxyId, uint64_t userData, void* conte
 // Link the given live nodes to every live node whose box comes within the margin of theirs
 static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margin )
 {
+	B3_ALLOC_STAGE( "aabb_contacts" );
 	b3DynamicTree tree = b3DynamicTree_Create( b3MaxInt( ctx->aliveCount, 1 ) );
 	for ( int i = 0; i < ctx->nodeCount; ++i )
 	{
@@ -1608,12 +1631,11 @@ static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margi
 
 	b3DynamicTree_Rebuild( &tree, true );
 
-	// Do not change a graph that fits. Only box contacts are optional: keep every shared
-	// mesh edge, every piece and the same concavity and hull budget tests.
+	// Keep box contacts sparse too if the seed edges already exceeded the pair budget.
 	b3MergeNeighborQuery query = { 0 };
 	query.ctx = ctx;
 	query.higherOnly = asking == NULL;
-	query.sparse = b3NeedsSparseLinks( ctx, &tree, asking, margin );
+	query.sparse = ctx->denseSeeds || b3NeedsSparseLinks( ctx, &tree, asking, margin );
 	for ( int i = 0; i < ctx->nodeCount; ++i )
 	{
 		if ( ctx->nodes[i].alive == false || ( asking != NULL && asking[i] == false ) )
@@ -1634,6 +1656,7 @@ static void b3LinkTouching( b3MergeContext* ctx, const bool* asking, float margi
 	}
 
 	b3DynamicTree_Destroy( &tree );
+	B3_ALLOC_STAGE( "hull_generation" );
 }
 
 // The bounds of the mesh triangles, and of the pieces too unless the merge starts from the
@@ -1680,7 +1703,7 @@ static bool b3ComputeMergeBounds( const b3ConvexMergeDef* def, bool withPieces, 
 static bool b3IsMergeDefValid( const b3ConvexMergeDef* def )
 {
 	if ( def == NULL || def->meshVertices == NULL || def->meshIndices == NULL ||
-		 def->meshVertexCount < 3 || def->meshTriangleCount < 1 )
+		 def->meshVertexCount < 3 || def->meshTriangleCount < 1 || def->meshTriangleCount > INT32_MAX / 3 )
 	{
 		return false;
 	}
@@ -1770,20 +1793,17 @@ static bool b3VertexLess( b3Vec3 a, b3Vec3 b, int indexA, int indexB )
 	return indexA < indexB;
 }
 
-// An edge of a seed triangle: its two welded vertices, and the node of the triangle
+// Sort by the welded ends, then by source order. The opposite corner and the direction
+// along the edge distinguish a repeated triangle from the other side of a sheet.
 typedef struct b3MergeEdge
 {
 	uint64_t key;
-	int node;
+	int triangle;
+	uint32_t corner;
 } b3MergeEdge;
 
-// Triangles are neighbors when they share an edge, the dual graph of HACD and of the Roblox
-// article. Vertices are welded by position, so a seam where the mesh splits its vertices for
-// normals or texture coordinates still joins. A triangle with an edge no other triangle shares,
-// at a crack, a T-junction or an open border, is also linked to every triangle its box touches.
-// Linking by touching boxes alone would make every triangle of a fan a neighbor of every other.
-static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* def,
-								 const int* triangleNodes )
+// Weld by position so seams for normals or texture coordinates still join.
+static int b3BuildSeedEdges( const b3ConvexMergeDef* def, b3MergeEdge* edges )
 {
 	int vertexCount = def->meshVertexCount;
 	const b3Vec3* vertices = def->meshVertices;
@@ -1837,25 +1857,25 @@ static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* de
 
 	b3Free( order, (size_t)vertexCount * sizeof( int ) );
 
-	int edgeCapacity = 3 * def->meshTriangleCount;
-	b3MergeEdge* edges = b3Alloc( (size_t)edgeCapacity * sizeof( b3MergeEdge ) );
 	int edgeCount = 0;
 	for ( int i = 0; i < def->meshTriangleCount; ++i )
 	{
-		if ( triangleNodes[i] < 0 )
+		uint32_t a = (uint32_t)weld[def->meshIndices[3 * i]];
+		uint32_t b = (uint32_t)weld[def->meshIndices[3 * i + 1]];
+		uint32_t c = (uint32_t)weld[def->meshIndices[3 * i + 2]];
+		if ( a == b || b == c || c == a )
 		{
 			continue;
 		}
 
 		for ( int k = 0; k < 3; ++k )
 		{
-			uint32_t a = (uint32_t)weld[def->meshIndices[3 * i + k]];
-			uint32_t b = (uint32_t)weld[def->meshIndices[3 * i + ( k + 1 ) % 3]];
-			if ( a != b )
-			{
-				uint64_t key = a < b ? ( (uint64_t)a << 32 ) | b : ( (uint64_t)b << 32 ) | a;
-				edges[edgeCount++] = ( b3MergeEdge ){ key, triangleNodes[i] };
-			}
+			uint64_t key = a < b ? ( (uint64_t)a << 32 ) | b : ( (uint64_t)b << 32 ) | a;
+			edges[edgeCount++] = ( b3MergeEdge ){ key, i, ( c << 1 ) | (uint32_t)( a < b ) };
+			uint32_t t = a;
+			a = b;
+			b = c;
+			c = t;
 		}
 	}
 
@@ -1864,7 +1884,7 @@ static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* de
 #define LESS( i, j )                                                                               \
 	( edges[(int)( i )].key < edges[(int)( j )].key ||                                             \
 	  ( edges[(int)( i )].key == edges[(int)( j )].key &&                                          \
-		edges[(int)( i )].node < edges[(int)( j )].node ) )
+		edges[(int)( i )].triangle < edges[(int)( j )].triangle ) )
 #define SWAP( i, j )                                                                               \
 	do                                                                                             \
 	{                                                                                              \
@@ -1876,6 +1896,106 @@ static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* de
 	QSORT( edgeCount, LESS, SWAP );
 #undef LESS
 #undef SWAP
+	return edgeCount;
+}
+
+// Count the work before making a single link. A pair sharing three edges contributes
+// three visits, even though the graph would only store one pair.
+static bool b3DenseSeedEdges( const b3MergeEdge* edges, int count )
+{
+	int64_t pairs = 0;
+	for ( int begin = 0; begin < count; )
+	{
+		int end = begin + 1;
+		while ( end < count && edges[end].key == edges[begin].key )
+		{
+			++end;
+		}
+		int64_t degree = end - begin;
+		pairs += degree * ( degree - 1 ) / 2;
+		if ( pairs > B3_MERGE_PAIR_LIMIT )
+		{
+			return true;
+		}
+		begin = end;
+	}
+	return false;
+}
+
+// On a dense mesh, keep the first copy of each oriented face, in source order, for
+// both sampling and merging. Only inspect its edge opposite the largest welded id.
+// Stamp each corner with the edge run it belongs to; even a fan takes linear work.
+static int32_t* b3UniqueSeeds( b3ConvexMergeDef* def, b3MergeEdge* edges, int* count, int* map )
+{
+	size_t bytes = 2 * (size_t)def->meshVertexCount * sizeof( int );
+	int* seen = b3AllocZero( bytes );
+	int kept = def->meshTriangleCount;
+	int stamp = 0;
+	for ( int i = 0; i < *count; ++i )
+	{
+		b3MergeEdge edge = edges[i];
+		if ( i == 0 || edge.key != edges[i - 1].key )
+		{
+			stamp = i + 1;
+		}
+		if ( ( edge.corner >> 1 ) > (uint32_t)edge.key )
+		{
+			if ( seen[edge.corner] == stamp )
+			{
+				map[edge.triangle] = -1;
+				--kept;
+			}
+			seen[edge.corner] = stamp;
+		}
+	}
+	b3Free( seen, bytes );
+	if ( kept == def->meshTriangleCount )
+	{
+		return NULL;
+	}
+
+	int32_t* indices = b3Alloc( 3 * (size_t)kept * sizeof( int32_t ) );
+	int next = 0;
+	for ( int i = 0; i < def->meshTriangleCount; ++i )
+	{
+		if ( map[i] != -1 )
+		{
+			map[i] = next;
+			memcpy( indices + 3 * next++, def->meshIndices + 3 * i, 3 * sizeof( int32_t ) );
+		}
+	}
+	def->meshIndices = indices;
+	def->meshTriangleCount = kept;
+	int written = 0;
+	for ( int i = 0; i < *count; ++i )
+	{
+		b3MergeEdge edge = edges[i];
+		edge.triangle = map[edge.triangle];
+		if ( edge.triangle >= 0 )
+		{
+			edges[written++] = edge;
+		}
+	}
+	*count = written;
+	return indices;
+}
+
+// A triangle with an open border also asks for box contacts, to bridge seams.
+static void b3LinkSeedTriangles( b3MergeContext* ctx, b3MergeEdge* edges, int edgeCount,
+								 const int* triangleNodes )
+{
+	// Translate source triangles to nodes, omitting faces too small to seed.
+	int count = 0;
+	for ( int i = 0; i < edgeCount; ++i )
+	{
+		int node = triangleNodes[edges[i].triangle];
+		if ( node >= 0 )
+		{
+			edges[count].key = edges[i].key;
+			edges[count++].triangle = node;
+		}
+	}
+	edgeCount = count;
 
 	bool* open = b3AllocZero( (size_t)b3MaxInt( ctx->nodeCount, 1 ) * sizeof( bool ) );
 	bool anyOpen = false;
@@ -1887,29 +2007,34 @@ static void b3LinkSeedTriangles( b3MergeContext* ctx, const b3ConvexMergeDef* de
 			end += 1;
 		}
 
-		bool shared = false;
-		for ( int i = begin; i < end; ++i )
+		if ( end - begin == 1 )
 		{
-			for ( int j = i + 1; j < end; ++j )
+			open[edges[begin].triangle] = true;
+			anyOpen = true;
+		}
+		else if ( ctx->denseSeeds && end - begin > 3 )
+		{
+			// A ring in source order connects every face at a non-manifold edge
+			// with two neighbors per face, without building a clique.
+			for ( int i = begin; i < end; ++i )
 			{
-				if ( edges[i].node != edges[j].node )
+				int next = i + 1 < end ? i + 1 : begin;
+				b3LinkNodes( ctx, edges[i].triangle, edges[next].triangle );
+			}
+		}
+		else
+		{
+			for ( int i = begin; i < end; ++i )
+			{
+				for ( int j = i + 1; j < end; ++j )
 				{
-					b3LinkNodes( ctx, edges[i].node, edges[j].node );
-					shared = true;
+					b3LinkNodes( ctx, edges[i].triangle, edges[j].triangle );
 				}
 			}
 		}
 
-		if ( shared == false )
-		{
-			open[edges[begin].node] = true;
-			anyOpen = true;
-		}
-
 		begin = end;
 	}
-
-	b3Free( edges, (size_t)edgeCapacity * sizeof( b3MergeEdge ) );
 
 	if ( anyOpen )
 	{
@@ -1946,18 +2071,42 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 
 	ctx->scratch = b3Alloc( (size_t)( 2 * B3_MAX_HULL_VERTICES ) * sizeof( b3Vec3 ) );
 
-	b3CreateMergeSamples( ctx, def, bounds );
-	b3CreateMergeGrid( ctx, bounds );
+	b3ConvexMergeDef seeds = *def;
+	b3MergeEdge* edges = NULL;
+	int edgeCount = 0;
+	int* triangleNodes = NULL;
+	int32_t* unique = NULL;
+	size_t triangleCount = (size_t)def->meshTriangleCount;
+	if ( def->seedTriangles )
+	{
+		B3_ALLOC_STAGE( "vertex_welding" );
+		edges = b3Alloc( 3 * triangleCount * sizeof( b3MergeEdge ) );
+		edgeCount = b3BuildSeedEdges( def, edges );
+		ctx->denseSeeds = b3DenseSeedEdges( edges, edgeCount );
+		triangleNodes = b3Alloc( triangleCount * sizeof( int ) );
+		if ( ctx->denseSeeds )
+		{
+			memset( triangleNodes, 0, triangleCount * sizeof( int ) );
+			unique = b3UniqueSeeds( &seeds, edges, &edgeCount, triangleNodes );
+		}
+	}
 
-	ctx->nodeCapacity = def->seedTriangles ? def->meshTriangleCount : def->pieceCount;
+	B3_ALLOC_STAGE( "surface_sampling" );
+	b3CreateMergeSamples( ctx, &seeds, bounds );
+	b3CreateMergeGrid( ctx, bounds );
+	B3_ALLOC_STAGE( "hull_generation" );
+
+	ctx->nodeCapacity = def->seedTriangles ? seeds.meshTriangleCount : def->pieceCount;
 	ctx->nodes = b3AllocZero( (size_t)ctx->nodeCapacity * sizeof( b3MergeNode ) );
 	if ( def->seedTriangles )
 	{
-		int* triangleNodes = b3Alloc( (size_t)def->meshTriangleCount * sizeof( int ) );
-		b3SeedTriangleNodes( ctx, def, triangleNodes );
+		b3SeedTriangleNodes( ctx, &seeds, triangleNodes );
 		ctx->aliveCount = ctx->nodeCount;
-		b3LinkSeedTriangles( ctx, def, triangleNodes );
-		b3Free( triangleNodes, (size_t)def->meshTriangleCount * sizeof( int ) );
+		b3Free( unique, 3 * (size_t)seeds.meshTriangleCount * sizeof( int32_t ) );
+		B3_ALLOC_STAGE( "shared_edge_adjacency" );
+		b3LinkSeedTriangles( ctx, edges, edgeCount, triangleNodes );
+		b3Free( edges, 3 * triangleCount * sizeof( b3MergeEdge ) );
+		b3Free( triangleNodes, triangleCount * sizeof( int ) );
 		return true;
 	}
 
@@ -2033,6 +2182,26 @@ static void b3DrainQueue( b3MergeContext* ctx )
 // with both ends among them is queued once, from its lower node.
 static void b3QueueLinks( b3MergeContext* ctx, const bool* nodes )
 {
+	// Each undirected link supplies one initial estimate. Avoid keeping the old
+	// and new multi-megabyte heaps resident at the same time as the full graph.
+	if ( ctx->heapCapacity == 0 && nodes == NULL && ctx->nodeCount >= B3_MERGE_COMPACT_MIN )
+	{
+		int64_t links = 0;
+		for ( int i = 0; i < ctx->nodeCount; ++i )
+		{
+			links += ctx->nodes[i].linkCount;
+		}
+		if ( links > 0 )
+		{
+			int capacity = 64;
+			while ( capacity < links / 2 && capacity <= B3_MERGE_PAIR_LIMIT )
+			{
+				capacity *= 2;
+			}
+			b3GrowQueue( ctx, capacity );
+		}
+	}
+
 	for ( int i = 0; i < ctx->nodeCount; ++i )
 	{
 		const b3MergeNode* node = ctx->nodes + i;
@@ -2368,11 +2537,19 @@ b3ConvexMergeResult* b3MergeConvexPieces( const b3ConvexMergeDef* def )
 	float limits[B3_MERGE_MAX_SWEEP_STEPS];
 	int stepCount = b3GetMergeLimits( def, meshBounds, limits );
 
+#ifdef __EMSCRIPTEN__
+	b3_allocTriangles = def->meshTriangleCount;
+#endif
 	b3MergeContext ctx;
 	if ( b3CreateMergeContext( &ctx, def ) == false )
 	{
+#ifdef __EMSCRIPTEN__
+		b3_allocTriangles = 0;
+#endif
+		B3_ALLOC_STAGE( "allocation" );
 		return NULL;
 	}
+	B3_ALLOC_STAGE( "hull_generation" );
 
 	// Each limit carries on from the hulls the one before left. The step to return is only known
 	// once all of them are in, so the hulls of every step that could be chosen are kept: the
@@ -2401,6 +2578,10 @@ b3ConvexMergeResult* b3MergeConvexPieces( const b3ConvexMergeDef* def )
 	}
 
 	b3DestroyMergeContext( &ctx );
+#ifdef __EMSCRIPTEN__
+	b3_allocTriangles = 0;
+#endif
+	B3_ALLOC_STAGE( "allocation" );
 
 	int best = def->sweepStep >= 0 ? b3MinInt( def->sweepStep, stepCount - 1 )
 								   : b3ChooseMergeStep( steps, stepCount, def->hullWeight );

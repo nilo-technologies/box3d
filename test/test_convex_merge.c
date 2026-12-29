@@ -1455,6 +1455,86 @@ static int MergeNearlyCoplanarSheetsTest( void )
 	return 0;
 }
 
+// Cyclic permutations and split vertex indices describe the same oriented triangle.
+// Even one face repeated this often would exhaust the Wasm heap on shared edges.
+static int MergeRepeatedFaces( void )
+{
+	WallMesh wall;
+	MakeWall( &wall, false );
+	b3ConvexMergeDef def = b3DefaultConvexMergeDef();
+	def.meshVertices = wall.vertices;
+	def.meshIndices = wall.indices;
+	def.meshVertexCount = WALL_VERTEX_COUNT;
+	def.meshTriangleCount = WALL_TRIANGLE_COUNT;
+	b3ConvexMergeResult* expected = b3MergeConvexPieces( &def );
+	ENSURE( expected != NULL );
+
+	enum { copies = 6000 };
+	static b3Vec3 vertices[WALL_VERTEX_COUNT + 3];
+	static int32_t indices[3 * ( WALL_TRIANGLE_COUNT + copies )];
+	for ( int i = 0; i < WALL_VERTEX_COUNT; ++i )
+	{
+		vertices[i] = wall.vertices[i];
+	}
+	for ( int i = 0; i < 3; ++i )
+	{
+		vertices[WALL_VERTEX_COUNT + i] = wall.vertices[wall.indices[i]];
+	}
+	for ( int i = 0; i < 3 * WALL_TRIANGLE_COUNT; ++i )
+	{
+		indices[i] = wall.indices[i];
+	}
+	for ( int i = 0; i < copies; ++i )
+	{
+		for ( int k = 0; k < 3; ++k )
+		{
+			indices[3 * ( WALL_TRIANGLE_COUNT + i ) + k] = WALL_VERTEX_COUNT + ( i + k ) % 3;
+		}
+	}
+
+	def.meshVertices = vertices;
+	def.meshIndices = indices;
+	def.meshVertexCount += 3;
+	def.meshTriangleCount += copies;
+	b3ConvexMergeResult* result = b3MergeConvexPieces( &def );
+	ENSURE( result != NULL );
+	ENSURE( IsSameResult( result, expected ) );
+	b3DestroyConvexMergeResult( result );
+	b3DestroyConvexMergeResult( expected );
+	return 0;
+}
+
+// More than 2^24 pairs at one edge, all distinct faces. Keep both ends of the fan.
+static int MergeSharedEdgeFan( void )
+{
+	enum { count = 5800 };
+	static b3Vec3 vertices[count + 2];
+	static int32_t indices[3 * count];
+	vertices[0] = ( b3Vec3 ){ 0.0f, 0.0f, 0.0f };
+	vertices[1] = ( b3Vec3 ){ 1.0f, 0.0f, 0.0f };
+	for ( int i = 0; i < count; ++i )
+	{
+		vertices[i + 2] = ( b3Vec3 ){ (float)i / ( count - 1 ), 1.0f, 0.0f };
+		indices[3 * i] = 0;
+		indices[3 * i + 1] = 1;
+		indices[3 * i + 2] = i + 2;
+	}
+
+	b3ConvexMergeDef def = b3DefaultConvexMergeDef();
+	def.meshVertices = vertices;
+	def.meshVertexCount = count + 2;
+	def.meshIndices = indices;
+	def.meshTriangleCount = count;
+	def.maxHullCount = 1;
+	b3ConvexMergeResult* result = b3MergeConvexPieces( &def );
+	ENSURE( result != NULL );
+	ENSURE( result->pieceCount == 1 );
+	ENSURE( IsCovered( result, vertices[2] ) );
+	ENSURE( IsCovered( result, vertices[count + 1] ) );
+	b3DestroyConvexMergeResult( result );
+	return 0;
+}
+
 // More than 2^24 pairs of overlapping boxes. All the pieces fit in one post of the wall.
 // The merge must keep both ends of the post, not just the first pieces encountered.
 static int MergeDenseOverlaps( void )
@@ -1529,6 +1609,8 @@ int ConvexMergeTest( void )
 	RUN_SUBTEST( FlatPiecesBecomeHulls );
 	RUN_SUBTEST( MergeNearlyCoplanarSheetsTest );
 	RUN_SUBTEST( MergeDenseOverlaps );
+	RUN_SUBTEST( MergeRepeatedFaces );
+	RUN_SUBTEST( MergeSharedEdgeFan );
 
 	return 0;
 }

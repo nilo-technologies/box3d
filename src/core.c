@@ -127,6 +127,36 @@ static b3FreeFcn* b3_freeFcn = NULL;
 
 static b3AtomicI64 b3_byteCount;
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten/em_js.h>
+
+_Thread_local const char* b3_allocStage = "allocation";
+_Thread_local int b3_allocTriangles;
+_Thread_local int b3_allocQueueCapacity;
+
+// malloc can return NULL in a growing Wasm heap. A write through NULL may corrupt
+// linear memory long before a later call traps. Throw at the failed allocation.
+// clang-format off
+EM_JS_DEPS( b3AllocationFailure, "$UTF8ToString" );
+EM_JS( void, b3ThrowAllocationFailure, ( size_t size, int budget, const char* stage, int triangles, int queueCapacity ), {
+	const code = budget ? "BOX3D_MEMORY_BUDGET_EXCEEDED" : "BOX3D_WASM_OOM";
+	const error = new WebAssembly.RuntimeError(code);
+	error.code = code;
+	error.stage = UTF8ToString(stage);
+	error.requestedBytes = size >>> 0;
+	error.wasmCapacityBytes = HEAPU8.byteLength;
+	if (triangles) error.triangleCount = triangles;
+	if (queueCapacity) error.queueCapacity = queueCapacity;
+	throw error;
+} );
+// clang-format on
+
+void b3ReportAllocationFailure( size_t size, bool budget )
+{
+	b3ThrowAllocationFailure( size, budget, b3_allocStage, b3_allocTriangles, b3_allocQueueCapacity );
+}
+#endif
+
 void b3SetAllocator( b3AllocFcn* allocFcn, b3FreeFcn* freeFcn )
 {
 	b3_allocFcn = allocFcn;
@@ -146,28 +176,31 @@ void* b3Alloc( size_t size )
 	// https://en.cppreference.com/w/c/memory/aligned_alloc
 	size_t alignedSize = ( ( size - 1 ) | ( B3_ALIGNMENT - 1 ) ) + 1;
 
+	void* ptr;
 	if ( b3_allocFcn != NULL )
 	{
-		void* ptr = b3_allocFcn( alignedSize, B3_ALIGNMENT );
-		b3TracyCAlloc( ptr, size );
-
-		B3_ASSERT( ptr != NULL );
-		B3_ASSERT( ( (uintptr_t)ptr & ( B3_ALIGNMENT - 1 ) ) == 0 );
-
-		return ptr;
+		ptr = b3_allocFcn( alignedSize, B3_ALIGNMENT );
 	}
-
-#ifdef B3_PLATFORM_WINDOWS
-	void* ptr = _aligned_malloc( alignedSize, B3_ALIGNMENT );
-#elif defined( B3_PLATFORM_ANDROID )
-	void* ptr = NULL;
-	if ( posix_memalign( &ptr, B3_ALIGNMENT, alignedSize ) != 0 )
+	else
 	{
-		// allocation failed, exit the application
-		exit( EXIT_FAILURE );
-	}
+#ifdef B3_PLATFORM_WINDOWS
+		ptr = _aligned_malloc( alignedSize, B3_ALIGNMENT );
+#elif defined( B3_PLATFORM_ANDROID )
+		if ( posix_memalign( &ptr, B3_ALIGNMENT, alignedSize ) != 0 )
+		{
+			// allocation failed, exit the application
+			exit( EXIT_FAILURE );
+		}
 #else
-	void* ptr = aligned_alloc( B3_ALIGNMENT, alignedSize );
+		ptr = aligned_alloc( B3_ALIGNMENT, alignedSize );
+#endif
+	}
+
+#ifdef __EMSCRIPTEN__
+	if ( ptr == NULL )
+	{
+		b3ReportAllocationFailure( size, false );
+	}
 #endif
 
 	b3TracyCAlloc( ptr, size );
