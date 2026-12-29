@@ -2131,12 +2131,12 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 		}
 	}
 
-	ctx->scratch = b3Alloc( (size_t)( 2 * B3_MAX_HULL_VERTICES ) * sizeof( b3Vec3 ) );
 	B3_ALLOC_STAGE( "surface_sampling" );
 	b3CreateMergeSamples( ctx, &seeds, bounds, totalArea );
 	b3CreateMergeGrid( ctx, bounds );
-	B3_ALLOC_STAGE( "hull_generation" );
 
+	B3_ALLOC_STAGE( "hull_generation" );
+	ctx->scratch = b3Alloc( (size_t)( 2 * B3_MAX_HULL_VERTICES ) * sizeof( b3Vec3 ) );
 	ctx->nodeCapacity = def->seedTriangles ? seeds.meshTriangleCount : def->pieceCount;
 	ctx->nodes = b3AllocZero( (size_t)ctx->nodeCapacity * sizeof( b3MergeNode ) );
 	if ( def->seedTriangles )
