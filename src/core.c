@@ -138,12 +138,12 @@ _Thread_local int b3_allocQueueCapacity;
 // linear memory long before a later call traps. Throw at the failed allocation.
 // clang-format off
 EM_JS_DEPS( b3AllocationFailure, "$UTF8ToString" );
-EM_JS( void, b3ThrowAllocationFailure, ( size_t size, int budget, const char* stage, int triangles, int queueCapacity ), {
+EM_JS( void, b3ThrowAllocationFailure, ( double size, int budget, const char* stage, int triangles, int queueCapacity ), {
 	const code = budget ? "BOX3D_MEMORY_BUDGET_EXCEEDED" : "BOX3D_WASM_OOM";
 	const error = new WebAssembly.RuntimeError(code);
 	error.code = code;
 	error.stage = UTF8ToString(stage);
-	error.requestedBytes = size >>> 0;
+	error.requestedBytes = size;
 	error.wasmCapacityBytes = HEAPU8.byteLength;
 	if (triangles) error.triangleCount = triangles;
 	if (queueCapacity) error.queueCapacity = queueCapacity;
@@ -151,9 +151,10 @@ EM_JS( void, b3ThrowAllocationFailure, ( size_t size, int budget, const char* st
 } );
 // clang-format on
 
-void b3ReportAllocationFailure( size_t size, bool budget )
+void b3ReportAllocationFailure( uint64_t size, bool budget )
 {
-	b3ThrowAllocationFailure( size, budget, b3_allocStage, b3_allocTriangles, b3_allocQueueCapacity );
+	// A rejected size may be larger than a Wasm pointer but still fits in a JS number.
+	b3ThrowAllocationFailure( (double)size, budget, b3_allocStage, b3_allocTriangles, b3_allocQueueCapacity );
 }
 #endif
 

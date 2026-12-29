@@ -383,9 +383,10 @@ static float b3SealedDepth( const b3MergeContext* ctx, const b3MergeSample* samp
 	return b3MinFloat( run, 2.0f * clearance );
 }
 
-// Samples spread over the mesh by area, plus one at the centroid of every triangle while the
-// mesh is small enough, so a sliver that the area walk steps over still has a say.
-static void b3CreateMergeSamples( b3MergeContext* ctx, const b3ConvexMergeDef* def, b3AABB bounds )
+// Mark which triangles can seed nodes while measuring the surface for sampling.
+// Even a sliver too small for the graph still contributes to the area walk.
+static double b3MeasureMergeSurface( b3MergeContext* ctx, const b3ConvexMergeDef* def,
+									 b3AABB bounds, int* triangleNodes )
 {
 	const b3Vec3* vertices = def->meshVertices;
 	const int32_t* indices = def->meshIndices;
@@ -414,15 +415,30 @@ static void b3CreateMergeSamples( b3MergeContext* ctx, const b3ConvexMergeDef* d
 		b3Vec3 a, b, c;
 		b3GetOutwardTriangle( def, i, flip, &a, &b, &c );
 		float length = b3Length( b3Cross( b3Sub( b, a ), b3Sub( c, a ) ) );
+		if ( triangleNodes != NULL )
+		{
+			triangleNodes[i] = 0.5f * length > ctx->tolerance * ctx->tolerance;
+		}
 		if ( length > FLT_MIN )
 		{
 			totalArea += 0.5 * (double)length;
 		}
 	}
 
-	ctx->samples = NULL;
-	ctx->sampleCount = 0;
-	ctx->sampleCapacity = 0;
+	return totalArea;
+}
+
+// Samples spread over the mesh by area, plus one at the centroid of every triangle while the
+// mesh is small enough, so a sliver that the area walk steps over still has a say.
+static void b3CreateMergeSamples( b3MergeContext* ctx, const b3ConvexMergeDef* def, b3AABB bounds,
+								  double totalArea )
+{
+	const b3Vec3* vertices = def->meshVertices;
+	const int32_t* indices = def->meshIndices;
+	int triangleCount = def->meshTriangleCount;
+	b3Vec3 origin = b3AABB_Center( bounds );
+	float flip = ctx->flip;
+
 	if ( totalArea <= 0.0 )
 	{
 		return;
@@ -1699,12 +1715,33 @@ static bool b3ComputeMergeBounds( const b3ConvexMergeDef* def, bool withPieces, 
 	return diagonal > 0.0 && diagonal <= B3_MERGE_MAX_DIAGONAL;
 }
 
+// Sort by the welded ends, then by source order. The opposite corner and the direction
+// along the edge distinguish a repeated triangle from the other side of a sheet.
+typedef struct b3MergeEdge
+{
+	uint64_t key;
+	int triangle;
+	uint32_t corner;
+} b3MergeEdge;
+
 // Is the definition fit to merge?
 static bool b3IsMergeDefValid( const b3ConvexMergeDef* def )
 {
 	if ( def == NULL || def->meshVertices == NULL || def->meshIndices == NULL ||
 		 def->meshVertexCount < 3 || def->meshTriangleCount < 1 || def->meshTriangleCount > INT32_MAX / 3 )
 	{
+		return false;
+	}
+
+	// An index count that fits in int can still overflow the edge array on a 32-bit heap.
+	// Check the full byte count before walking the input or allocating any scratch space.
+	if ( def->seedTriangles && (size_t)def->meshTriangleCount > PTRDIFF_MAX / ( 3 * sizeof( b3MergeEdge ) ) )
+	{
+#ifdef __EMSCRIPTEN__
+		B3_ALLOC_STAGE( "vertex_welding" );
+		b3_allocTriangles = def->meshTriangleCount;
+		b3ReportAllocationFailure( (uint64_t)def->meshTriangleCount * 3 * sizeof( b3MergeEdge ), true );
+#endif
 		return false;
 	}
 
@@ -1743,23 +1780,22 @@ static bool b3IsMergeDefValid( const b3ConvexMergeDef* def )
 	return true;
 }
 
-// One flat node for every triangle of the source mesh. triangleNodes receives the node of each
-// triangle, or -1 for a triangle too small to be one.
+// Replace the seed flags from b3MeasureMergeSurface with node indices, or -1 for no node.
 static void b3SeedTriangleNodes( b3MergeContext* ctx, const b3ConvexMergeDef* def,
 								 int* triangleNodes )
 {
 	for ( int i = 0; i < def->meshTriangleCount; ++i )
 	{
-		triangleNodes[i] = -1;
+		if ( triangleNodes[i] == 0 )
+		{
+			triangleNodes[i] = -1;
+			continue;
+		}
+
 		b3Vec3 a, b, c;
 		b3GetOutwardTriangle( def, i, ctx->flip, &a, &b, &c );
 		b3Vec3 cross = b3Cross( b3Sub( b, a ), b3Sub( c, a ) );
 		float length = b3Length( cross );
-		if ( 0.5f * length <= ctx->tolerance * ctx->tolerance )
-		{
-			continue;
-		}
-
 		triangleNodes[i] = ctx->nodeCount;
 		b3MergeNode* node = ctx->nodes + ctx->nodeCount++;
 		node->polygon = b3Alloc( 3 * sizeof( b3Vec3 ) );
@@ -1793,17 +1829,8 @@ static bool b3VertexLess( b3Vec3 a, b3Vec3 b, int indexA, int indexB )
 	return indexA < indexB;
 }
 
-// Sort by the welded ends, then by source order. The opposite corner and the direction
-// along the edge distinguish a repeated triangle from the other side of a sheet.
-typedef struct b3MergeEdge
-{
-	uint64_t key;
-	int triangle;
-	uint32_t corner;
-} b3MergeEdge;
-
 // Weld by position so seams for normals or texture coordinates still join.
-static int b3BuildSeedEdges( const b3ConvexMergeDef* def, b3MergeEdge* edges )
+static int b3BuildSeedEdges( const b3ConvexMergeDef* def, const int* triangleNodes, b3MergeEdge* edges )
 {
 	int vertexCount = def->meshVertexCount;
 	const b3Vec3* vertices = def->meshVertices;
@@ -1860,6 +1887,11 @@ static int b3BuildSeedEdges( const b3ConvexMergeDef* def, b3MergeEdge* edges )
 	int edgeCount = 0;
 	for ( int i = 0; i < def->meshTriangleCount; ++i )
 	{
+		if ( triangleNodes[i] == 0 )
+		{
+			continue;
+		}
+
 		uint32_t a = (uint32_t)weld[def->meshIndices[3 * i]];
 		uint32_t b = (uint32_t)weld[def->meshIndices[3 * i + 1]];
 		uint32_t c = (uint32_t)weld[def->meshIndices[3 * i + 2]];
@@ -1958,6 +1990,7 @@ static int32_t* b3UniqueSeeds( b3ConvexMergeDef* def, b3MergeEdge* edges, int* c
 	int next = 0;
 	for ( int i = 0; i < def->meshTriangleCount; ++i )
 	{
+		// Keep both seed flags (0 and 1) for sampling. Only -1 marks a duplicate.
 		if ( map[i] != -1 )
 		{
 			map[i] = next;
@@ -2059,7 +2092,6 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 	*ctx = ( b3MergeContext ){ 0 };
 	ctx->maxHullVertices = b3ClampInt( def->maxHullVertices, 4, B3_MERGE_MAX_HULL_VERTICES );
 	ctx->tolerance = 1.0e-4f * diagonal;
-	ctx->flip = 1.0f;
 
 	// The ladder spans three decades up to the size of the mesh
 	float ladderRatio = powf( 1024.0f, 1.0f / (float)( B3_MERGE_LADDER_COUNT - 1 ) );
@@ -2069,30 +2101,39 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 		ctx->ladder[i] = ladderRatio * ctx->ladder[i - 1];
 	}
 
-	ctx->scratch = b3Alloc( (size_t)( 2 * B3_MAX_HULL_VERTICES ) * sizeof( b3Vec3 ) );
-
 	b3ConvexMergeDef seeds = *def;
 	b3MergeEdge* edges = NULL;
 	int edgeCount = 0;
 	int* triangleNodes = NULL;
 	int32_t* unique = NULL;
 	size_t triangleCount = (size_t)def->meshTriangleCount;
+	size_t edgeBytes = 3 * triangleCount * sizeof( b3MergeEdge );
 	if ( def->seedTriangles )
 	{
 		B3_ALLOC_STAGE( "vertex_welding" );
-		edges = b3Alloc( 3 * triangleCount * sizeof( b3MergeEdge ) );
-		edgeCount = b3BuildSeedEdges( def, edges );
-		ctx->denseSeeds = b3DenseSeedEdges( edges, edgeCount );
 		triangleNodes = b3Alloc( triangleCount * sizeof( int ) );
+	}
+
+	double totalArea = b3MeasureMergeSurface( ctx, def, bounds, triangleNodes );
+	if ( def->seedTriangles )
+	{
+		edges = b3Alloc( edgeBytes );
+		edgeCount = b3BuildSeedEdges( def, triangleNodes, edges );
+		ctx->denseSeeds = b3DenseSeedEdges( edges, edgeCount );
 		if ( ctx->denseSeeds )
 		{
-			memset( triangleNodes, 0, triangleCount * sizeof( int ) );
 			unique = b3UniqueSeeds( &seeds, edges, &edgeCount, triangleNodes );
+			if ( unique != NULL )
+			{
+				// Removing repeated faces can change the winding as well as the area.
+				totalArea = b3MeasureMergeSurface( ctx, &seeds, bounds, triangleNodes );
+			}
 		}
 	}
 
+	ctx->scratch = b3Alloc( (size_t)( 2 * B3_MAX_HULL_VERTICES ) * sizeof( b3Vec3 ) );
 	B3_ALLOC_STAGE( "surface_sampling" );
-	b3CreateMergeSamples( ctx, &seeds, bounds );
+	b3CreateMergeSamples( ctx, &seeds, bounds, totalArea );
 	b3CreateMergeGrid( ctx, bounds );
 	B3_ALLOC_STAGE( "hull_generation" );
 
@@ -2105,7 +2146,7 @@ static bool b3CreateMergeContext( b3MergeContext* ctx, const b3ConvexMergeDef* d
 		b3Free( unique, 3 * (size_t)seeds.meshTriangleCount * sizeof( int32_t ) );
 		B3_ALLOC_STAGE( "shared_edge_adjacency" );
 		b3LinkSeedTriangles( ctx, edges, edgeCount, triangleNodes );
-		b3Free( edges, 3 * triangleCount * sizeof( b3MergeEdge ) );
+		b3Free( edges, edgeBytes );
 		b3Free( triangleNodes, triangleCount * sizeof( int ) );
 		return true;
 	}

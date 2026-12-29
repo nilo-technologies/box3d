@@ -1504,6 +1504,47 @@ static int MergeRepeatedFaces( void )
 	return 0;
 }
 
+// The upper sheet is repeated, so it outweighs the lower one in the winding calculation.
+// Counting the tiny faces would spuriously trigger dense deduplication, reverse the winding
+// and thicken the upper sheet upwards instead of downwards.
+static int MergeIgnoresUnseededEdges( void )
+{
+	enum { copies = 3400 };
+	b3Vec3 vertices[] = {
+		{ 0, 0, 1 }, { 1, 0, 1 }, { 0, 1, 1 },
+		{ 2, 0, 0 }, { 3.5f, 0, 0 }, { 2, 1, 0 },
+		{ 0, 0, 0.5f }, { 1, 0, 0.5f }, { 0, 0, 0.5f },
+	};
+	int32_t indices[3 * ( 3 + copies )] = { 0, 1, 2, 0, 1, 2, 3, 4, 5 };
+	for ( int i = 0; i < copies; ++i )
+	{
+		indices[3 * ( i + 3 )] = 6;
+		indices[3 * ( i + 3 ) + 1] = 7;
+		indices[3 * ( i + 3 ) + 2] = 8;
+	}
+
+	b3ConvexMergeDef def = b3DefaultConvexMergeDef();
+	def.meshVertices = vertices;
+	def.meshVertexCount = ARRAY_COUNT( vertices );
+	def.meshIndices = indices;
+	def.meshTriangleCount = ARRAY_COUNT( indices ) / 3;
+	def.enableSweep = false;
+	def.sampleCount = 64;
+
+	// Coincident ends, three distinct collinear corners, and positive area below tolerance.
+	const b3Vec3 corners[] = { { 0, 0, 0.5f }, { 0.5f, 0, 0.5f }, { 0.5f, 1e-7f, 0.5f } };
+	for ( int i = 0; i < ARRAY_COUNT( corners ); ++i )
+	{
+		vertices[8] = corners[i];
+		b3ConvexMergeResult* result = b3MergeConvexPieces( &def );
+		ENSURE( result != NULL );
+		ENSURE( result->pieceCount == 2 );
+		ENSURE( IsCovered( result, ( b3Vec3 ){ 0.25f, 0.25f, 0.999f } ) );
+		b3DestroyConvexMergeResult( result );
+	}
+	return 0;
+}
+
 // More than 2^24 pairs at one edge, all distinct faces. Keep both ends of the fan.
 static int MergeSharedEdgeFan( void )
 {
@@ -1610,6 +1651,7 @@ int ConvexMergeTest( void )
 	RUN_SUBTEST( MergeNearlyCoplanarSheetsTest );
 	RUN_SUBTEST( MergeDenseOverlaps );
 	RUN_SUBTEST( MergeRepeatedFaces );
+	RUN_SUBTEST( MergeIgnoresUnseededEdges );
 	RUN_SUBTEST( MergeSharedEdgeFan );
 
 	return 0;

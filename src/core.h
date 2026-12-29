@@ -159,7 +159,7 @@ typedef struct b3AtomicI64
 extern _Thread_local const char* b3_allocStage;
 extern _Thread_local int b3_allocTriangles;
 extern _Thread_local int b3_allocQueueCapacity;
-void b3ReportAllocationFailure( size_t size, bool budget );
+void b3ReportAllocationFailure( uint64_t size, bool budget );
 #define B3_ALLOC_STAGE( stage ) ( b3_allocStage = stage )
 #else
 #define B3_ALLOC_STAGE( stage ) ( (void)0 )
