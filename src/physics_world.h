@@ -343,7 +343,9 @@ static inline b3Manifold* b3AllocateManifolds( b3World* world, int count )
 	int currentCount = world->manifoldAllocators.count;
 	for ( int i = currentCount; i < count; ++i )
 	{
-		b3BlockAllocator allocator = b3CreateBlockAllocator( ( i + 1 ) * sizeof( b3Manifold ), 2 * B3_BLOCK_SIZE );
+		// One wide contact on a rough mesh makes the allocators of every smaller count too. Blocks are made
+		// when a count is first used: reserving them here takes about 137 kB * count * (count + 1) / 2 for good.
+		b3BlockAllocator allocator = b3CreateBlockAllocator( ( i + 1 ) * sizeof( b3Manifold ), 0 );
 		b3Array_Push( world->manifoldAllocators, allocator );
 	}
 

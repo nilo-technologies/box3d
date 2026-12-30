@@ -1797,6 +1797,77 @@ static int BodySimLocatorTest( void )
 	return LocatorFastFlagTest();
 }
 
+// A wide box on a rough mesh has one contact with many manifolds. That one contact must not
+// reserve blocks for every smaller manifold count, which took 9 MB here and is kept until the world is destroyed.
+static int WideContactMemoryTest( void )
+{
+	enum
+	{
+		n = 13
+	};
+	b3Vec3 vertices[n * n];
+	int32_t indices[6 * ( n - 1 ) * ( n - 1 )];
+	uint32_t seed = 7;
+	for ( int i = 0; i < n * n; ++i )
+	{
+		seed = seed * 1664525u + 1013904223u;
+		float height = -0.175f * (float)( seed >> 16 ) / 65535.0f;
+		vertices[i] = (b3Vec3){ 0.3375f * (float)( i / n ) - 2.025f, height, 0.3375f * (float)( i % n ) - 2.025f };
+	}
+	int indexCount = 0;
+	for ( int i = 0; i < n - 1; ++i )
+	{
+		for ( int j = 0; j < n - 1; ++j )
+		{
+			int a = i * n + j;
+			int quad[6] = { a, a + 1, a + n, a + n, a + 1, a + n + 1 };
+			memcpy( indices + indexCount, quad, sizeof( quad ) );
+			indexCount += 6;
+		}
+	}
+
+	b3MeshDef meshDef = { 0 };
+	meshDef.vertices = vertices;
+	meshDef.vertexCount = n * n;
+	meshDef.indices = indices;
+	meshDef.triangleCount = indexCount / 3;
+	meshDef.identifyEdges = true;
+	b3MeshData* mesh = b3CreateMesh( &meshDef, NULL, 0 );
+	ENSURE( mesh != NULL );
+
+	b3WorldDef worldDef = b3DefaultWorldDef();
+	b3WorldId worldId = b3CreateWorld( &worldDef );
+	b3BodyDef bodyDef = b3DefaultBodyDef();
+	b3ShapeDef shapeDef = b3DefaultShapeDef();
+	b3CreateMeshShape( b3CreateBody( worldId, &bodyDef ), &shapeDef, mesh, b3Vec3_one );
+
+	bodyDef.type = b3_dynamicBody;
+	bodyDef.position = (b3Pos){ 0.0f, 0.3f, 0.0f };
+	b3BodyId slabId = b3CreateBody( worldId, &bodyDef );
+	b3BoxHull slab = b3MakeBoxHull( 1.0f, 0.12f, 1.0f );
+	b3CreateHullShape( slabId, &shapeDef, &slab.base );
+
+	int64_t before = b3World_GetCounters( worldId ).byteCount;
+	int mostManifolds = 0;
+	for ( int i = 0; i < 120; ++i )
+	{
+		b3World_Step( worldId, 1.0f / 60.0f, 4 );
+		b3ContactData contact;
+		if ( b3Body_GetContactData( slabId, &contact, 1 ) == 1 )
+		{
+			mostManifolds = contact.manifoldCount > mostManifolds ? contact.manifoldCount : mostManifolds;
+		}
+	}
+	int64_t grown = b3World_GetCounters( worldId ).byteCount - before;
+
+	b3DestroyWorld( worldId );
+	b3DestroyMesh( mesh );
+
+	ENSURE( mostManifolds >= 8 );
+	ENSURE( grown < 2 * 1024 * 1024 );
+	return 0;
+}
+
 int WorldTest( void )
 {
 	RUN_SUBTEST( HelloWorld );
@@ -1825,6 +1896,7 @@ int WorldTest( void )
 	RUN_SUBTEST( TestEnlargedProxyDestroyed );
 	RUN_SUBTEST( TestCompoundShapeCount );
 	RUN_SUBTEST( BodySimLocatorTest );
+	RUN_SUBTEST( WideContactMemoryTest );
 
 	return 0;
 }
